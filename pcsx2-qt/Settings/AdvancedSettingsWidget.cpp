@@ -66,6 +66,9 @@ AdvancedSettingsWidget::AdvancedSettingsWidget(SettingsWindow* settings_dialog, 
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.pineEnable, "EmuCore", "EnablePINE", false);
 	SettingWidgetBinder::BindWidgetToIntSetting(sif, m_ui.pineSlot, "EmuCore", "PINESlot", 28011);
 
+	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.mcpEnable, "EmuCore", "EnableMCP", false);
+	SettingWidgetBinder::BindWidgetToIntSetting(sif, m_ui.mcpPort, "EmuCore", "MCPPort", 28012);
+
 	dialog()->registerWidgetHelp(m_ui.eeRoundingMode, tr("Rounding Mode"), tr("Chop/Zero (Default)"), tr("Changes how PCSX2 handles rounding while emulating the Emotion Engine's Floating Point Unit (EE FPU). "
 																										 "Because the various FPUs in the PS2 are non-compliant with international standards, some games may need different modes to do math correctly. The default value handles the vast majority of games; <b>modifying this setting when a game is not having a visible problem can cause instability.</b>"));
 	dialog()->registerWidgetHelp(m_ui.eeDivRoundingMode, tr("Division Rounding Mode"), tr("Nearest (Default)"), tr("Determines how the results of floating-point division are rounded. Some games need specific settings; <b>modifying this setting when a game is not having a visible problem can cause instability.</b>"));
@@ -156,6 +159,14 @@ AdvancedSettingsWidget::AdvancedSettingsWidget(SettingsWindow* settings_dialog, 
 		tr("Enables the PINE Inter-Process Communication system, allowing external programs to interact with the emulator."));
 	dialog()->registerWidgetHelp(m_ui.pineSlot, tr("PINE Slot"), tr("28011"),
 		tr("The network port slot used for PINE IPC connections."));
+
+	dialog()->registerWidgetHelp(m_ui.mcpEnable, tr("Enable MCP Server"), tr("Unchecked"),
+		tr("Starts a Model Context Protocol (MCP) server inside the emulator, so that AI assistants and other MCP clients "
+		   "can inspect and control the running game. The server only accepts connections from this computer (127.0.0.1) "
+		   "and starts or stops as soon as this option is changed."));
+	dialog()->registerWidgetHelp(m_ui.mcpPort, tr("MCP Server Port"), tr("28012"),
+		tr("The TCP port on 127.0.0.1 where the MCP server listens. Changing it while the server is running restarts the "
+		   "server on the new port."));
 }
 
 AdvancedSettingsWidget::~AdvancedSettingsWidget() = default;
