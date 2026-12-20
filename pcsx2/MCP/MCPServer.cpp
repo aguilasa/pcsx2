@@ -256,8 +256,68 @@ namespace MCP
 			return out;
 		}
 
+		// Well-formed UTF-8 as RFC 3629 defines it: no overlong forms, no UTF-16
+		// surrogates, nothing above U+10FFFF, no sequence cut short.
+		bool IsValidUTF8(std::string_view text)
+		{
+			size_t i = 0;
+			while (i < text.size())
+			{
+				const u8 lead = static_cast<u8>(text[i]);
+				if (lead < 0x80)
+				{
+					i++;
+					continue;
+				}
+
+				size_t length;
+				u8 low = 0x80;
+				u8 high = 0xBF;
+				if (lead >= 0xC2 && lead <= 0xDF)
+					length = 2;
+				else if (lead >= 0xE0 && lead <= 0xEF)
+				{
+					length = 3;
+					if (lead == 0xE0)
+						low = 0xA0;
+					else if (lead == 0xED)
+						high = 0x9F;
+				}
+				else if (lead >= 0xF0 && lead <= 0xF4)
+				{
+					length = 4;
+					if (lead == 0xF0)
+						low = 0x90;
+					else if (lead == 0xF4)
+						high = 0x8F;
+				}
+				else
+					return false;
+
+				if (text.size() - i < length)
+					return false;
+
+				// The second byte carries the range limits of the lead byte.
+				const u8 second = static_cast<u8>(text[i + 1]);
+				if (second < low || second > high)
+					return false;
+
+				for (size_t j = 2; j < length; j++)
+				{
+					if ((static_cast<u8>(text[i + j]) & 0xC0) != 0x80)
+						return false;
+				}
+
+				i += length;
+			}
+
+			return true;
+		}
+
 		// MCP 2026-07-28, Streamable HTTP, "Value Encoding": a name that is not
-		// plain ASCII arrives as "=?base64?<Base64 of the UTF-8 text>?=".
+		// plain ASCII arrives as "=?base64?<Base64 of the UTF-8 text>?=". Bytes
+		// that are not UTF-8 make the header malformed, so they never reach an
+		// error message.
 		std::optional<std::string> DecodeNameHeader(std::string_view value)
 		{
 			constexpr std::string_view PREFIX = "=?base64?";
@@ -267,7 +327,12 @@ namespace MCP
 				value.substr(0, PREFIX.size()) == PREFIX &&
 				value.substr(value.size() - SUFFIX.size()) == SUFFIX)
 			{
-				return DecodeBase64(value.substr(PREFIX.size(), value.size() - PREFIX.size() - SUFFIX.size()));
+				std::optional<std::string> decoded =
+					DecodeBase64(value.substr(PREFIX.size(), value.size() - PREFIX.size() - SUFFIX.size()));
+				if (!decoded || !IsValidUTF8(*decoded))
+					return std::nullopt;
+
+				return decoded;
 			}
 
 			return std::string(value);

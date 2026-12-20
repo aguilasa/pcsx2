@@ -732,6 +732,40 @@ TEST(MCPModern, NameHeaderIsDecodedFromBase64)
 	EXPECT_EQ(unknown.ErrorMessage(), "Unknown tool: caf\xC3\xA9");
 }
 
+TEST(MCPModern, NameHeaderThatIsNotUTF8IsRefusedWithoutEchoingIt)
+{
+	MCPServer server(TestInfo());
+	ASSERT_TRUE(server.RegisterTool(EchoTool()));
+
+	const std::string params = CallParams("echo", "{\"text\":\"hi\"}");
+
+	// Each one decodes to bytes that are not UTF-8: a lone 0xFF, a lead byte
+	// cut short at the end, an overlong '/', a UTF-16 surrogate, a code point
+	// above U+10FFFF, a three-byte sequence missing its last byte, and a lone
+	// continuation byte.
+	for (const char* header : {"=?base64?/w==?=", "=?base64?ZWNoww==?=", "=?base64?wK8=?=", "=?base64?7aCA?=",
+			 "=?base64?9JCAgA==?=", "=?base64?4oI=?=", "=?base64?gA==?="})
+	{
+		const HTTPResponse response = server.HandleHTTPRequest(Modern("tools/call", params, header));
+		EXPECT_EQ(response.status, 400) << header;
+
+		rapidjson::Document json;
+		json.Parse<rapidjson::kParseValidateEncodingFlag>(response.body.data(), response.body.size());
+		ASSERT_FALSE(json.HasParseError()) << header;
+		ASSERT_TRUE(json.IsObject() && json.HasMember("error") && json["error"].IsObject()) << header;
+		EXPECT_EQ(json["error"]["code"].GetInt(), -32020) << header;
+		for (const char byte : response.body)
+			ASSERT_LT(static_cast<unsigned char>(byte), 0x80) << header;
+	}
+
+	// A four-byte sequence is UTF-8, so it is still compared with the body and
+	// echoed in the mismatch message. "8J+YgA==" is U+1F600.
+	const Answer valid = Ask(server, Modern("tools/call", params, "=?base64?8J+YgA==?="));
+	EXPECT_EQ(Outcome(valid), "400 -32020");
+	EXPECT_EQ(valid.ErrorMessage(),
+		"Header mismatch: Mcp-Name header value '\xF0\x9F\x98\x80' does not match body value 'echo'");
+}
+
 TEST(MCPModern, MissingMetaFieldIsInvalidParams)
 {
 	const MCPServer server(TestInfo());
