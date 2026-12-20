@@ -1133,16 +1133,24 @@ namespace
 		std::vector<std::function<void()>> m_queue;
 	};
 
-	// Stop() on a thread of its own, so that a Stop() that hangs fails the test
-	// instead of hanging it: the queued work is then run to let it finish.
+	// Waits for work started with std::async that may be stuck behind the CPU
+	// thread. If it has not returned within five seconds the queued work is run
+	// to let it finish, so a wait that is never released fails the test instead
+	// of hanging it.
+	bool ReturnsWithin(std::future<void>& work, FakeCPUThread& cpu_thread)
+	{
+		const bool returned = work.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+		if (!returned)
+			cpu_thread.RunQueued();
+		work.get();
+		return returned;
+	}
+
+	// Stop() on a thread of its own, see ReturnsWithin().
 	bool StopReturns(MCPServer& server, FakeCPUThread& cpu_thread)
 	{
 		std::future<void> stopped = std::async(std::launch::async, [&server]() { server.Stop(); });
-		const bool returned = stopped.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-		if (!returned)
-			cpu_thread.RunQueued();
-		stopped.get();
-		return returned;
+		return ReturnsWithin(stopped, cpu_thread);
 	}
 } // namespace
 
@@ -1164,17 +1172,17 @@ TEST(MCPCPUThread, RunsOnTheOtherThreadAndWaitsForIt)
 	std::thread::id ran_on;
 	std::atomic_bool returned{false};
 	bool result = false;
-	std::thread caller([&]() {
+	std::future<void> caller = std::async(std::launch::async, [&]() {
 		result = server.RunOnCPUThread([&ran_on]() { ran_on = std::this_thread::get_id(); });
 		returned.store(true);
 	});
 
-	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	EXPECT_TRUE(cpu_thread.WaitForQueued());
 	std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	EXPECT_FALSE(returned.load());
 
 	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
-	caller.join();
+	EXPECT_TRUE(ReturnsWithin(caller, cpu_thread));
 	EXPECT_TRUE(result);
 	EXPECT_EQ(ran_on, std::this_thread::get_id());
 }
@@ -1187,12 +1195,13 @@ TEST(MCPCPUThread, StopWithdrawsWhatHasNotStarted)
 
 	int runs = 0;
 	bool result = true;
-	std::thread caller([&]() { result = server.RunOnCPUThread([&runs]() { runs++; }); });
-	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	std::future<void> caller = std::async(std::launch::async, [&]() { result = server.RunOnCPUThread([&runs]() { runs++; }); });
+	EXPECT_TRUE(cpu_thread.WaitForQueued());
 
 	// The thread that would run the function is the one that stops the server.
+	// Stop() alone has to release the caller, nothing else runs the queue.
 	EXPECT_TRUE(StopReturns(server, cpu_thread));
-	caller.join();
+	EXPECT_TRUE(ReturnsWithin(caller, cpu_thread));
 	EXPECT_FALSE(result);
 
 	// The function is still queued, and running the queue now must not reach it.
@@ -1200,10 +1209,10 @@ TEST(MCPCPUThread, StopWithdrawsWhatHasNotStarted)
 	EXPECT_EQ(runs, 0);
 
 	// A stopped server can be used again.
-	std::thread second_caller([&]() { result = server.RunOnCPUThread([&runs]() { runs++; }); });
-	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	caller = std::async(std::launch::async, [&]() { result = server.RunOnCPUThread([&runs]() { runs++; }); });
+	EXPECT_TRUE(cpu_thread.WaitForQueued());
 	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
-	second_caller.join();
+	EXPECT_TRUE(ReturnsWithin(caller, cpu_thread));
 	EXPECT_TRUE(result);
 	EXPECT_EQ(runs, 1);
 }
@@ -1212,14 +1221,13 @@ TEST(MCPCPUThread, QueuedWorkMayOutliveTheServer)
 {
 	FakeCPUThread cpu_thread;
 	int runs = 0;
-	std::thread caller;
 	{
 		MCPServer server(TestInfo());
 		server.SetCPUThreadDispatcher(cpu_thread.Dispatcher());
-		caller = std::thread([&]() { server.RunOnCPUThread([&runs]() { runs++; }); });
-		ASSERT_TRUE(cpu_thread.WaitForQueued());
+		std::future<void> caller = std::async(std::launch::async, [&]() { server.RunOnCPUThread([&runs]() { runs++; }); });
+		EXPECT_TRUE(cpu_thread.WaitForQueued());
 		EXPECT_TRUE(StopReturns(server, cpu_thread));
-		caller.join();
+		EXPECT_TRUE(ReturnsWithin(caller, cpu_thread));
 	}
 
 	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
@@ -1382,20 +1390,20 @@ TEST(MCPServerSocket, StopDoesNotWaitForAToolThatWaitsForTheCPUThread)
 
 	// Served: the handler waits, the CPU thread runs the function, the answer goes out.
 	std::string response;
-	std::thread client([&]() { response = Exchange(port, call); });
-	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	std::future<void> client = std::async(std::launch::async, [&]() { response = Exchange(port, call); });
+	EXPECT_TRUE(cpu_thread.WaitForQueued());
 	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
-	client.join();
+	EXPECT_TRUE(ReturnsWithin(client, cpu_thread));
 	EXPECT_EQ(BodyOf(response),
 		"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"run\"}],\"isError\":false}}");
 	EXPECT_EQ(runs, 1);
 
 	// Stopped from the thread the handler waits for: Stop() joins the server
 	// thread, so it only returns if the handler is released first.
-	client = std::thread([&]() { response = Exchange(port, call); });
-	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	client = std::async(std::launch::async, [&]() { response = Exchange(port, call); });
+	EXPECT_TRUE(cpu_thread.WaitForQueued());
 	EXPECT_TRUE(StopReturns(server, cpu_thread));
-	client.join();
+	EXPECT_TRUE(ReturnsWithin(client, cpu_thread));
 	EXPECT_FALSE(server.IsRunning());
 
 	EXPECT_EQ(cpu_thread.RunQueued(), 1u);

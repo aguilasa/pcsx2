@@ -58,13 +58,14 @@ namespace MCP
 			VMState state = VMState::Shutdown;
 			std::string title;
 			std::string serial;
+			std::string disc_version;
 			u32 disc_crc = 0;
 			u32 current_crc = 0;
 		};
 
 		// All of it is written by the CPU thread, and the CRC of the running
 		// executable has no lock of its own, so it is read there: one consistent
-		// picture, not five values read while a game is being started.
+		// picture, not six values read while a game is being started.
 		ToolResult GetStatus(const MCPServer& server)
 		{
 			Status status;
@@ -72,6 +73,7 @@ namespace MCP
 				status.state = VMManager::GetState();
 				status.title = VMManager::GetTitle(true);
 				status.serial = VMManager::GetDiscSerial();
+				status.disc_version = VMManager::GetDiscVersion();
 				status.disc_crc = VMManager::GetDiscCRC();
 				status.current_crc = VMManager::GetCurrentCRC();
 			});
@@ -82,6 +84,7 @@ namespace MCP
 			AddString(result, "state", GetVMStateName(status.state));
 			AddString(result, "title", status.title);
 			AddString(result, "serial", status.serial);
+			AddString(result, "disc_version", status.disc_version);
 			AddString(result, "disc_crc", FormatCRC(status.disc_crc));
 			AddString(result, "current_crc", FormatCRC(status.current_crc));
 			AddString(result, "emulator_version", BuildVersion::GitRev);
@@ -98,7 +101,8 @@ namespace MCP
 			"Emulator status",
 			"Reports what PCSX2 is doing right now. 'state' is one of: shutdown (no game is loaded and no virtual "
 			"machine exists), initializing, running, paused, resetting, stopping. 'title' and 'serial' (for example "
-			"SLUS-20002) identify the disc, and are empty strings when there is none. 'disc_crc' is the CRC of the "
+			"SLUS-20002) identify the disc and 'disc_version' is the version its boot configuration declares (for example "
+			"1.10); all three are empty strings when there is none. 'disc_crc' is the CRC of the "
 			"disc's boot executable and 'current_crc' the CRC of the executable that is running, both as 8 hexadecimal "
 			"digits, 00000000 when unknown; they differ while the BIOS is still starting the game. 'emulator_version' "
 			"is the PCSX2 build. Takes no arguments and changes nothing.",
