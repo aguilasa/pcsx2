@@ -1259,6 +1259,24 @@ u16 MCP::HTTPServer::GetPort() const
 	return IsRunning() ? m_impl->port : 0;
 }
 
+std::string MCP::HTTPServer::GetListenAddress() const
+{
+	if (!IsRunning())
+		return std::string();
+
+	sockaddr_in address = {};
+	socklen_t address_size = sizeof(address);
+	if (getsockname(m_impl->listen_sock, reinterpret_cast<sockaddr*>(&address), &address_size) != 0 ||
+		address.sin_family != AF_INET)
+	{
+		return std::string();
+	}
+
+	const u32 host = ntohl(address.sin_addr.s_addr);
+	return std::to_string((host >> 24) & 0xFF) + "." + std::to_string((host >> 16) & 0xFF) + "." +
+		   std::to_string((host >> 8) & 0xFF) + "." + std::to_string(host & 0xFF);
+}
+
 bool MCP::HTTPServer::WriteStream(u64 connection_id, std::string_view data)
 {
 	std::unique_lock lock(m_impl->stream_mutex);

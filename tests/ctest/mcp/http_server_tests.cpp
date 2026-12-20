@@ -454,6 +454,24 @@ TEST(HTTPResponse, StatusResponseCarriesTheReason)
 }
 
 // ------------------------------------------------------------------------------------------------
+// Server, listening address
+// ------------------------------------------------------------------------------------------------
+
+TEST(HTTPServer, ListensOnLoopbackOnly)
+{
+	HTTPServer server;
+	EXPECT_EQ(server.GetListenAddress(), "");
+
+	Error error;
+	ASSERT_TRUE(server.Start(0, [](const HTTPRequest&) { return MakeHTTPStatusResponse(204); }, HTTPLimits(), &error))
+		<< error.GetDescription();
+	EXPECT_EQ(server.GetListenAddress(), "127.0.0.1");
+
+	server.Stop();
+	EXPECT_EQ(server.GetListenAddress(), "");
+}
+
+// ------------------------------------------------------------------------------------------------
 // Server, over a real loopback socket
 // ------------------------------------------------------------------------------------------------
 

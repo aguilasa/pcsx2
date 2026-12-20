@@ -160,6 +160,10 @@ namespace MCP
 		// The port being listened on, zero when not running.
 		u16 GetPort() const;
 
+		// The IPv4 address the listening socket is bound to, as getsockname()
+		// reports it ("127.0.0.1"). Empty when not running.
+		std::string GetListenAddress() const;
+
 		// Queues bytes for a streaming response. Safe from any thread. A stream
 		// exists from the moment the handler that opened it returns. False means
 		// the stream is gone: the client left, it was closed, or the server stopped.
