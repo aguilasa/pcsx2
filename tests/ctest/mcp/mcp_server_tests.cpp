@@ -11,10 +11,16 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <future>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -1075,6 +1081,152 @@ TEST(MCPRegistry, RegisterToolsStopsAtTheFirstRefusal)
 }
 
 // ------------------------------------------------------------------------------------------------
+// Work handed to the CPU thread
+// ------------------------------------------------------------------------------------------------
+
+namespace
+{
+	// Stands in for the CPU thread: what the dispatcher queues runs only when
+	// the test says so, on the thread that calls RunQueued().
+	class FakeCPUThread
+	{
+	public:
+		MCPServer::CPUThreadDispatcher Dispatcher()
+		{
+			return [this](std::function<void()> function) {
+				std::unique_lock lock(m_mutex);
+				m_queue.push_back(std::move(function));
+			};
+		}
+
+		size_t RunQueued()
+		{
+			std::vector<std::function<void()>> queue;
+			{
+				std::unique_lock lock(m_mutex);
+				queue.swap(m_queue);
+			}
+
+			for (std::function<void()>& function : queue)
+				function();
+			return queue.size();
+		}
+
+		// False if nothing was queued within five seconds.
+		bool WaitForQueued()
+		{
+			for (int i = 0; i < 5000; i++)
+			{
+				{
+					std::unique_lock lock(m_mutex);
+					if (!m_queue.empty())
+						return true;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+
+			return false;
+		}
+
+	private:
+		std::mutex m_mutex;
+		std::vector<std::function<void()>> m_queue;
+	};
+
+	// Stop() on a thread of its own, so that a Stop() that hangs fails the test
+	// instead of hanging it: the queued work is then run to let it finish.
+	bool StopReturns(MCPServer& server, FakeCPUThread& cpu_thread)
+	{
+		std::future<void> stopped = std::async(std::launch::async, [&server]() { server.Stop(); });
+		const bool returned = stopped.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+		if (!returned)
+			cpu_thread.RunQueued();
+		stopped.get();
+		return returned;
+	}
+} // namespace
+
+TEST(MCPCPUThread, WithoutADispatcherNothingRuns)
+{
+	const MCPServer server(TestInfo());
+
+	bool ran = false;
+	EXPECT_FALSE(server.RunOnCPUThread([&ran]() { ran = true; }));
+	EXPECT_FALSE(ran);
+}
+
+TEST(MCPCPUThread, RunsOnTheOtherThreadAndWaitsForIt)
+{
+	MCPServer server(TestInfo());
+	FakeCPUThread cpu_thread;
+	server.SetCPUThreadDispatcher(cpu_thread.Dispatcher());
+
+	std::thread::id ran_on;
+	std::atomic_bool returned{false};
+	bool result = false;
+	std::thread caller([&]() {
+		result = server.RunOnCPUThread([&ran_on]() { ran_on = std::this_thread::get_id(); });
+		returned.store(true);
+	});
+
+	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	EXPECT_FALSE(returned.load());
+
+	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
+	caller.join();
+	EXPECT_TRUE(result);
+	EXPECT_EQ(ran_on, std::this_thread::get_id());
+}
+
+TEST(MCPCPUThread, StopWithdrawsWhatHasNotStarted)
+{
+	MCPServer server(TestInfo());
+	FakeCPUThread cpu_thread;
+	server.SetCPUThreadDispatcher(cpu_thread.Dispatcher());
+
+	int runs = 0;
+	bool result = true;
+	std::thread caller([&]() { result = server.RunOnCPUThread([&runs]() { runs++; }); });
+	ASSERT_TRUE(cpu_thread.WaitForQueued());
+
+	// The thread that would run the function is the one that stops the server.
+	EXPECT_TRUE(StopReturns(server, cpu_thread));
+	caller.join();
+	EXPECT_FALSE(result);
+
+	// The function is still queued, and running the queue now must not reach it.
+	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
+	EXPECT_EQ(runs, 0);
+
+	// A stopped server can be used again.
+	std::thread second_caller([&]() { result = server.RunOnCPUThread([&runs]() { runs++; }); });
+	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
+	second_caller.join();
+	EXPECT_TRUE(result);
+	EXPECT_EQ(runs, 1);
+}
+
+TEST(MCPCPUThread, QueuedWorkMayOutliveTheServer)
+{
+	FakeCPUThread cpu_thread;
+	int runs = 0;
+	std::thread caller;
+	{
+		MCPServer server(TestInfo());
+		server.SetCPUThreadDispatcher(cpu_thread.Dispatcher());
+		caller = std::thread([&]() { server.RunOnCPUThread([&runs]() { runs++; }); });
+		ASSERT_TRUE(cpu_thread.WaitForQueued());
+		EXPECT_TRUE(StopReturns(server, cpu_thread));
+		caller.join();
+	}
+
+	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
+	EXPECT_EQ(runs, 0);
+}
+
+// ------------------------------------------------------------------------------------------------
 // Over a real loopback socket
 // ------------------------------------------------------------------------------------------------
 
@@ -1203,6 +1355,51 @@ TEST(MCPServerSocket, ServesBothRevisionsOnOnePort)
 
 	// Stopped, the table opens again.
 	EXPECT_TRUE(server.RegisterTool(NamedTool("late")));
+}
+
+TEST(MCPServerSocket, StopDoesNotWaitForAToolThatWaitsForTheCPUThread)
+{
+	MCPServer server(TestInfo());
+	FakeCPUThread cpu_thread;
+	server.SetCPUThreadDispatcher(cpu_thread.Dispatcher());
+
+	int runs = 0;
+	ToolDefinition tool;
+	tool.name = "read_machine";
+	tool.description = "Reads something on the CPU thread.";
+	tool.handler = [&server, &runs](const rapidjson::Value&) {
+		if (!server.RunOnCPUThread([&runs]() { runs++; }))
+			return ToolResult::Error("not run");
+		return ToolResult::Text("run");
+	};
+	ASSERT_TRUE(server.RegisterTool(std::move(tool)));
+
+	Error error;
+	ASSERT_TRUE(server.Start(0, &error)) << error.GetDescription();
+	const u16 port = server.GetPort();
+
+	const std::string call = RawPost(port, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read_machine\"}}");
+
+	// Served: the handler waits, the CPU thread runs the function, the answer goes out.
+	std::string response;
+	std::thread client([&]() { response = Exchange(port, call); });
+	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
+	client.join();
+	EXPECT_EQ(BodyOf(response),
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"run\"}],\"isError\":false}}");
+	EXPECT_EQ(runs, 1);
+
+	// Stopped from the thread the handler waits for: Stop() joins the server
+	// thread, so it only returns if the handler is released first.
+	client = std::thread([&]() { response = Exchange(port, call); });
+	ASSERT_TRUE(cpu_thread.WaitForQueued());
+	EXPECT_TRUE(StopReturns(server, cpu_thread));
+	client.join();
+	EXPECT_FALSE(server.IsRunning());
+
+	EXPECT_EQ(cpu_thread.RunQueued(), 1u);
+	EXPECT_EQ(runs, 1);
 }
 
 #endif // _WIN32

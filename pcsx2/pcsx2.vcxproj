@@ -372,6 +372,7 @@
     <ClCompile Include="LayeredSettingsInterface.cpp" />
     <ClCompile Include="MCP\HTTPServer.cpp" />
     <ClCompile Include="MCP\MCPServer.cpp" />
+    <ClCompile Include="MCP\MCPTools_System.cpp" />
     <ClCompile Include="PINE.cpp" />
     <ClCompile Include="FW.cpp" />
     <ClCompile Include="PerformanceMetrics.cpp" />
@@ -822,6 +823,7 @@
     <ClInclude Include="LayeredSettingsInterface.h" />
     <ClInclude Include="MCP\HTTPServer.h" />
     <ClInclude Include="MCP\MCPServer.h" />
+    <ClInclude Include="MCP\MCPTools.h" />
     <ClInclude Include="PINE.h" />
     <ClInclude Include="FW.h" />
     <ClInclude Include="PerformanceMetrics.h" />

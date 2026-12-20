@@ -23,6 +23,7 @@
 #include "ImGui/ImGuiOverlays.h"
 #include "Input/InputManager.h"
 #include "IopBios.h"
+#include "MCP/MCPTools.h"
 #include "MTGS.h"
 #include "MTVU.h"
 #include "PINE.h"
@@ -136,6 +137,8 @@ namespace VMManager
 	static void ResetResumeTimestamp();
 	static void SaveSessionTime(const std::string& prev_serial);
 	static void ReloadPINE();
+	static void ReloadMCP();
+	static void ShutdownMCP();
 
 	static float GetTargetSpeedForLimiterMode(LimiterModeType mode);
 	static void ResetFrameLimiter();
@@ -166,6 +169,9 @@ static std::deque<std::thread> s_save_state_threads;
 static std::mutex s_save_state_threads_mutex;
 
 static std::recursive_mutex s_info_mutex;
+
+// Created, started, stopped and destroyed on the CPU thread only.
+static std::unique_ptr<MCP::MCPServer> s_mcp_server;
 static std::string s_disc_serial;
 static std::string s_disc_elf;
 static std::string s_disc_version;
@@ -428,6 +434,10 @@ bool VMManager::Internal::CPUThreadInitialize()
 
 	ReloadPINE();
 
+	// The MCP server does not need a virtual machine: it is up from here until
+	// CPUThreadShutdown(), so a client can reach the emulator before any game runs.
+	ReloadMCP();
+
 	if (EmuConfig.EnableDiscordPresence)
 		InitializeDiscordPresence();
 
@@ -443,6 +453,7 @@ void VMManager::Internal::CPUThreadShutdown()
 	ShutdownDiscordPresence();
 
 	PINEServer::Deinitialize();
+	ShutdownMCP();
 
 	Achievements::Shutdown(false);
 
@@ -3149,6 +3160,9 @@ void VMManager::CheckForMiscConfigChanges(const Pcsx2Config& old_config)
 			ShutdownDiscordPresence();
 	}
 
+	// Takes effect at once, with or without a virtual machine.
+	ReloadMCP();
+
 	if (HasValidVM() && (EmuConfig.EnableThreadPinning != old_config.EnableThreadPinning ||
 							(s_thread_affinities_set && EmuConfig.Speedhacks.vuThread != old_config.Speedhacks.vuThread)))
 	{
@@ -3225,6 +3239,7 @@ void VMManager::EnforceAchievementsChallengeModeSettings()
 	// Input recording/playback is probably an issue.
 	EmuConfig.EnableRecordingTools = false;
 	EmuConfig.EnablePINE = false;
+	EmuConfig.EnableMCP = false;
 
 	// Framerates should be at default.
 	EmuConfig.GS.FramerateNTSC = Pcsx2Config::GSOptions::DEFAULT_FRAME_RATE_NTSC;
@@ -3814,6 +3829,53 @@ void VMManager::ReloadPINE()
 
 	if (EmuConfig.EnablePINE)
 		PINEServer::Initialize(EmuConfig.PINESlot);
+}
+
+void VMManager::ReloadMCP()
+{
+	const bool running = s_mcp_server && s_mcp_server->IsRunning();
+	if (EmuConfig.EnableMCP == running && (!running || s_mcp_server->GetPort() == EmuConfig.MCPPort))
+		return;
+
+	ShutdownMCP();
+
+	if (!EmuConfig.EnableMCP)
+		return;
+
+	if (EmuConfig.MCPPort < 1 || EmuConfig.MCPPort > 65535)
+	{
+		Console.Error(fmt::format("MCP: Port {} is not valid, the server was not started.", EmuConfig.MCPPort));
+		return;
+	}
+
+	std::unique_ptr<MCP::MCPServer> server =
+		std::make_unique<MCP::MCPServer>(MCP::ServerInfo{"pcsx2", "PCSX2", BuildVersion::GitRev});
+
+	// Not the blocking form of Host::RunOnCPUThread(): the server does the
+	// waiting itself, in a way that ShutdownMCP() can interrupt from this thread.
+	server->SetCPUThreadDispatcher(
+		[](std::function<void()> function) { Host::RunOnCPUThread(std::move(function), false); });
+	MCP::RegisterAllTools(*server);
+
+	Error error;
+	if (!server->Start(static_cast<u16>(EmuConfig.MCPPort), &error))
+	{
+		Console.Error(fmt::format("MCP: Failed to start the server on 127.0.0.1:{}: {}", EmuConfig.MCPPort, error.GetDescription()));
+		return;
+	}
+
+	Console.WriteLn(Color_StrongGreen,
+		fmt::format("MCP: Server listening on http://127.0.0.1:{}{}", server->GetPort(), MCP::ENDPOINT_PATH));
+	s_mcp_server = std::move(server);
+}
+
+void VMManager::ShutdownMCP()
+{
+	if (!s_mcp_server)
+		return;
+
+	s_mcp_server.reset();
+	Console.WriteLn("MCP: Server stopped.");
 }
 
 void VMManager::InitializeDiscordPresence()

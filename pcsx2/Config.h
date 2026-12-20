@@ -1359,6 +1359,7 @@ struct Pcsx2Config
 		EnablePatches : 1, // enables patch detection and application
 		EnableCheats : 1, // enables cheat detection and application
 		EnablePINE : 1, // enables inter-process communication
+		EnableMCP : 1, // enables the built-in Model Context Protocol server
 		EnableWideScreenPatches : 1,
 		EnableNoInterlacingPatches : 1,
 		EnableFastBoot : 1,
@@ -1405,6 +1406,7 @@ struct Pcsx2Config
 	std::string GzipIsoIndexTemplate; // for quick-access index with gzipped ISO
 
 	int PINESlot;
+	int MCPPort; // TCP port of the MCP server on 127.0.0.1
 
 	int RtcYear;
 	int RtcMonth;

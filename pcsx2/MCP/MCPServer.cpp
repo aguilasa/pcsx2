@@ -6,6 +6,8 @@
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -593,8 +595,33 @@ namespace MCP
 	// Server
 	// ------------------------------------------------------------------------------------------------
 
+	// Shared with the functions queued on the CPU thread, which can outlive
+	// both the call that queued them and the server.
+	struct MCPServer::CPUThreadGate
+	{
+		enum class CallState
+		{
+			Pending, // Queued, not started.
+			Running,
+			Done,
+			Withdrawn, // The caller gave up, the function must not run.
+		};
+
+		std::mutex mutex;
+		std::condition_variable changed;
+
+		// True while Stop() runs: no new call is taken.
+		bool stopping = false;
+
+		// Counts the calls to Stop(). A waiting call compares it with the value
+		// it started with, so it cannot miss a Stop() that came and went before
+		// it woke up.
+		u64 stop_count = 0;
+	};
+
 	MCPServer::MCPServer(ServerInfo info)
 		: m_info(std::move(info))
+		, m_cpu_thread_gate(std::make_shared<CPUThreadGate>())
 	{
 	}
 
@@ -763,6 +790,58 @@ namespace MCP
 		return MakeRPCResponse(std::move(reply), id, allocator);
 	}
 
+	void MCPServer::SetCPUThreadDispatcher(CPUThreadDispatcher dispatcher)
+	{
+		m_cpu_thread_dispatcher = std::move(dispatcher);
+	}
+
+	bool MCPServer::RunOnCPUThread(const std::function<void()>& function) const
+	{
+		using CallState = CPUThreadGate::CallState;
+
+		if (!m_cpu_thread_dispatcher)
+			return false;
+
+		const std::shared_ptr<CPUThreadGate> gate = m_cpu_thread_gate;
+		u64 stop_count;
+		{
+			std::unique_lock lock(gate->mutex);
+			if (gate->stopping)
+				return false;
+			stop_count = gate->stop_count;
+		}
+
+		// `function` is only touched after the state left Pending, and from then
+		// on this call does not return before the state is Done.
+		const std::shared_ptr<CallState> state = std::make_shared<CallState>(CallState::Pending);
+		m_cpu_thread_dispatcher([gate, state, &function]() {
+			{
+				std::unique_lock lock(gate->mutex);
+				if (*state != CallState::Pending)
+					return;
+				*state = CallState::Running;
+			}
+
+			function();
+
+			{
+				std::unique_lock lock(gate->mutex);
+				*state = CallState::Done;
+			}
+			gate->changed.notify_all();
+		});
+
+		std::unique_lock lock(gate->mutex);
+		gate->changed.wait(lock, [&gate, &state, stop_count]() {
+			return *state == CallState::Done || (*state == CallState::Pending && gate->stop_count != stop_count);
+		});
+		if (*state == CallState::Done)
+			return true;
+
+		*state = CallState::Withdrawn;
+		return false;
+	}
+
 	bool MCPServer::Start(u16 port, Error* error)
 	{
 		return m_http.Start(
@@ -771,7 +850,19 @@ namespace MCP
 
 	void MCPServer::Stop()
 	{
+		// Releases the handler that waits for the CPU thread, which may be the
+		// thread this runs on, and turns away the ones that come before the join.
+		{
+			std::unique_lock lock(m_cpu_thread_gate->mutex);
+			m_cpu_thread_gate->stopping = true;
+			m_cpu_thread_gate->stop_count++;
+		}
+		m_cpu_thread_gate->changed.notify_all();
+
 		m_http.Stop();
+
+		std::unique_lock lock(m_cpu_thread_gate->mutex);
+		m_cpu_thread_gate->stopping = false;
 	}
 
 	bool MCPServer::IsRunning() const

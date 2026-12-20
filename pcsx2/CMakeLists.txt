@@ -842,12 +842,14 @@ set(pcsx2DebugToolsHeaders
 # MCP sources
 set(pcsx2MCPSources
 	MCP/HTTPServer.cpp
-	MCP/MCPServer.cpp)
+	MCP/MCPServer.cpp
+	MCP/MCPTools_System.cpp)
 
 # MCP headers
 set(pcsx2MCPHeaders
 	MCP/HTTPServer.h
-	MCP/MCPServer.h)
+	MCP/MCPServer.h
+	MCP/MCPTools.h)
 
 set(pcsx2HostSources
 	Host/AudioStream.cpp

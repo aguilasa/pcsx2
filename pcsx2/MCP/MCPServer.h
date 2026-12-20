@@ -10,6 +10,7 @@
 #include "rapidjson/document.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -88,8 +89,8 @@ namespace MCP
 	// what it reads and answers ToolResult::Error() for a bad value.
 	//
 	// Handlers run on the HTTP server thread, one at a time. A handler that
-	// reads or changes the emulated machine has to marshal that work to the CPU
-	// thread itself and wait for it. It must not call MCPServer::Stop().
+	// reads or changes the emulated machine hands that work to the CPU thread
+	// with MCPServer::RunOnCPUThread(). It must not call MCPServer::Stop().
 	using ToolHandler = std::function<ToolResult(const rapidjson::Value& arguments)>;
 
 	struct ToolDefinition
@@ -130,6 +131,26 @@ namespace MCP
 		// Registers every entry, stopping at the first one refused.
 		bool RegisterTools(std::vector<ToolDefinition> tools, std::string* error = nullptr);
 
+		// Queues a function on the CPU thread and returns at once, without
+		// waiting for it to run. Functions run in the order they were queued.
+		using CPUThreadDispatcher = std::function<void(std::function<void()>)>;
+
+		// How RunOnCPUThread() reaches the CPU thread. Set before Start().
+		void SetCPUThreadDispatcher(CPUThreadDispatcher dispatcher);
+
+		// For tool handlers: runs `function` on the CPU thread and waits for it.
+		// True means it ran to the end. False means it did not run and never
+		// will: the server is stopping, or there is no dispatcher. The handler
+		// then answers ToolResult::Error().
+		//
+		// The wait is what keeps Stop() safe to call from the CPU thread. Blocking
+		// the handler on the CPU thread directly would hang both: Stop() joins the
+		// server thread, which would be waiting for the thread Stop() is on.
+		// Here Stop() first withdraws every function that has not started.
+		//
+		// `function` must not stop or destroy the server.
+		bool RunOnCPUThread(const std::function<void()>& function) const;
+
 		size_t GetToolCount() const;
 		bool HasTool(std::string_view name) const;
 
@@ -168,7 +189,9 @@ namespace MCP
 		// for a free port, see GetPort().
 		bool Start(u16 port, Error* error = nullptr);
 
-		// Joins the server thread. Must not be called from a tool handler.
+		// Joins the server thread. Must not be called from a tool handler, nor
+		// from a function given to RunOnCPUThread(). A handler waiting in
+		// RunOnCPUThread() for a function that has not started is released first.
 		void Stop();
 
 		bool IsRunning() const;
@@ -186,11 +209,16 @@ namespace MCP
 			ToolHandler handler;
 		};
 
+		// What RunOnCPUThread() and Stop() share. Defined in the source file.
+		struct CPUThreadGate;
+
 		const Tool* FindTool(std::string_view name) const;
 
 		ServerInfo m_info;
 		std::vector<Tool> m_tools; // In registration order, the order of tools/list.
 		std::unordered_map<std::string, size_t> m_tool_index;
+		CPUThreadDispatcher m_cpu_thread_dispatcher;
+		std::shared_ptr<CPUThreadGate> m_cpu_thread_gate;
 		HTTPServer m_http;
 
 		// Defined in the source file, where the request handlers live.
