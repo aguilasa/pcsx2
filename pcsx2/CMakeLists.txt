@@ -839,6 +839,14 @@ set(pcsx2DebugToolsHeaders
 	DebugTools/DisVUops.h
 	DebugTools/BiosDebugData.h)
 
+# MCP sources
+set(pcsx2MCPSources
+	MCP/HTTPServer.cpp)
+
+# MCP headers
+set(pcsx2MCPHeaders
+	MCP/HTTPServer.h)
+
 set(pcsx2HostSources
 	Host/AudioStream.cpp
 	Host/CubebAudioStream.cpp
@@ -1105,6 +1113,8 @@ target_sources(PCSX2 PRIVATE
 	${pcsx2RecordingSources}
 	${pcsx2DebugToolsSources}
 	${pcsx2DebugToolsHeaders}
+	${pcsx2MCPSources}
+	${pcsx2MCPHeaders}
 	${pcsx2HostSources}
 	${pcsx2HostHeaders}
 	${pcsx2ImGuiSources}

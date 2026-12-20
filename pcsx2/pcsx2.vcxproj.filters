@@ -289,6 +289,9 @@
     <Filter Include="System\Ps2\EmotionEngine\EE\Dynarec\arm64">
       <UniqueIdentifier>{cd8ec519-2196-43f7-86de-7faced2d4296}</UniqueIdentifier>
     </Filter>
+    <Filter Include="System\MCP">
+      <UniqueIdentifier>{69d06f58-ee2e-4d8b-9239-6aec73db93f4}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <None Include="Docs\License.txt">
@@ -805,6 +808,9 @@
     </ClCompile>
     <ClCompile Include="CDVD\Linux\DriveUtility.cpp">
       <Filter>System\Ps2\Iop\CDVD\Linux</Filter>
+    </ClCompile>
+    <ClCompile Include="MCP\HTTPServer.cpp">
+      <Filter>System\MCP</Filter>
     </ClCompile>
     <ClCompile Include="PINE.cpp">
       <Filter>System</Filter>
@@ -1711,6 +1717,9 @@
     </ClInclude>
     <ClInclude Include="CDVD\CDVDdiscReader.h">
       <Filter>System\Ps2\Iop\CDVD</Filter>
+    </ClInclude>
+    <ClInclude Include="MCP\HTTPServer.h">
+      <Filter>System\MCP</Filter>
     </ClInclude>
     <ClInclude Include="PINE.h">
       <Filter>System\Include</Filter>
