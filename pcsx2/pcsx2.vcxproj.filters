@@ -812,6 +812,9 @@
     <ClCompile Include="MCP\HTTPServer.cpp">
       <Filter>System\MCP</Filter>
     </ClCompile>
+    <ClCompile Include="MCP\MCPServer.cpp">
+      <Filter>System\MCP</Filter>
+    </ClCompile>
     <ClCompile Include="PINE.cpp">
       <Filter>System</Filter>
     </ClCompile>
@@ -1719,6 +1722,9 @@
       <Filter>System\Ps2\Iop\CDVD</Filter>
     </ClInclude>
     <ClInclude Include="MCP\HTTPServer.h">
+      <Filter>System\MCP</Filter>
+    </ClInclude>
+    <ClInclude Include="MCP\MCPServer.h">
       <Filter>System\MCP</Filter>
     </ClInclude>
     <ClInclude Include="PINE.h">

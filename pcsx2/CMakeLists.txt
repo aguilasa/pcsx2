@@ -841,11 +841,13 @@ set(pcsx2DebugToolsHeaders
 
 # MCP sources
 set(pcsx2MCPSources
-	MCP/HTTPServer.cpp)
+	MCP/HTTPServer.cpp
+	MCP/MCPServer.cpp)
 
 # MCP headers
 set(pcsx2MCPHeaders
-	MCP/HTTPServer.h)
+	MCP/HTTPServer.h
+	MCP/MCPServer.h)
 
 set(pcsx2HostSources
 	Host/AudioStream.cpp
@@ -1167,6 +1169,7 @@ target_link_libraries(PCSX2_FLAGS INTERFACE
 	cubeb
 	rcheevos
 	discord-rpc
+	rapidjson
 	simpleini
 	freesurround
 	Freetype::Freetype
