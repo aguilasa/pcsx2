@@ -32,10 +32,14 @@ namespace MCP
 	// Registers of the EE and IOP CPUs.
 	void RegisterCpuTools(MCPServer& server);
 
+	// Memory of the EE and IOP.
+	void RegisterMemoryTools(MCPServer& server);
+
 	// Every group. Called once on a server that is not running yet.
 	inline void RegisterAllTools(MCPServer& server)
 	{
 		RegisterSystemTools(server);
 		RegisterCpuTools(server);
+		RegisterMemoryTools(server);
 	}
 } // namespace MCP
