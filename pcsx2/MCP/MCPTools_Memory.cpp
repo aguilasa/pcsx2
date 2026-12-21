@@ -4,7 +4,6 @@
 #include "MCP/MCPTools.h"
 
 #include "IopMem.h"
-#include "MTVU.h"
 #include "R3000A.h"
 #include "R5900.h"
 #include "VMManager.h"
@@ -32,12 +31,13 @@ namespace MCP
 		// Memory of the EE and of the IOP, reached through each CPU's own address
 		// space as its code sees it.
 		//
-		// Only plain memory is touched: RAM, scratchpad, VU memory and the like,
-		// copied with the same page-safe routines the debugger uses. Addresses
-		// served by a hardware handler (I/O registers, unmapped space) are
-		// refused instead of being read or written, so a call never has the side
-		// effects of a register access and never faults. The BIOS ROM is not
-		// writable.
+		// Only plain memory is touched: RAM, scratchpad, VU0 data memory, the
+		// BIOS ROM, copied with the same page-safe routines the debugger uses.
+		// Addresses served by a hardware handler (I/O registers, unmapped space,
+		// and also VU0 and VU1 micro memory and VU1 data memory, which the EE
+		// reaches through handlers) are refused instead of being read or written,
+		// so a call never has the side effects of a register access and never
+		// faults. The BIOS ROM is not writable.
 		//
 		// Everything runs on the CPU thread, while the machine is running (at a
 		// frame boundary) or paused. After a write the recompilers drop any code
@@ -268,17 +268,6 @@ namespace MCP
 			return (physical >= 0x1e000000 && physical < 0x20000000);
 		}
 
-		// VU1 may run on its own thread; its memory is touched once that thread
-		// has finished the work it was given.
-		void SyncVU1(CPU cpu, u32 address, u32 length)
-		{
-			if (cpu != CPU::EE || !THREAD_VU1)
-				return;
-			const u64 end = static_cast<u64>(address) + length;
-			if (address < 0x11010000u && end > 0x11000000u)
-				vu1Thread.WaitVU();
-		}
-
 		// On the CPU thread. Returns the first address that could not be read,
 		// or nothing when every byte was read.
 		std::optional<u32> ReadBytes(CPU cpu, u32 address, u8* data, u32 length)
@@ -403,7 +392,6 @@ namespace MCP
 				if (!HasMachine(state))
 					return;
 
-				SyncVU1(cpu, address, length);
 				failed = ReadBytes(cpu, address, data.data(), length);
 			});
 			if (!ran)
@@ -511,7 +499,6 @@ namespace MCP
 				if (!HasMachine(state))
 					return;
 
-				SyncVU1(cpu, address, length);
 				failed = ReadBytes(cpu, address, previous.data(), length);
 				if (failed.has_value())
 					return;
@@ -549,9 +536,10 @@ namespace MCP
 			"read_memory",
 			"Read memory",
 			"Reads 'length' bytes, 1 to 4096, starting at 'address' in the address space of 'cpu': \"ee\" (the Emotion "
-			"Engine: main RAM at 0x00000000, its kseg0/kseg1 views at 0x80000000/0xa0000000, scratchpad at 0x70000000, "
-			"VU memory at 0x11000000, the BIOS ROM at 0x1fc00000) or \"iop\" (the I/O processor: its RAM at 0x00000000, the BIOS ROM at "
-			"0x1fc00000). "
+			"Engine: main RAM from 0x00080000 as a running game maps it, all of it including the kernel's first 512 KB "
+			"through the kseg0/kseg1 views at 0x80000000/0xa0000000, scratchpad at 0x70000000, VU0 data memory at "
+			"0x11004000, the BIOS ROM at 0x1fc00000; VU micro memory and VU1 memory are not reachable) or \"iop\" (the "
+			"I/O processor: its RAM at 0x00000000, the BIOS ROM at 0x1fc00000). "
 			"Only plain memory is read; a range that touches unmapped space or hardware registers fails as a whole, "
 			"naming the first such address. Answers 'bytes', two hexadecimal digits per byte in memory order. With "
 			"'width' 16, 32 or 64 it also answers 'values', the range split into little-endian numbers of that many "
