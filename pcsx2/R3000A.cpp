@@ -32,6 +32,11 @@ static constexpr uint iopWaitCycles = 384; // Keep inline with EE wait cycle max
 
 bool iopEventTestIsActive = false;
 
+// Set by the IOP recompiler when a breakpoint or memcheck stops the IOP. The EE event test still
+// runs iopEventTest() after the IOP returns; this keeps it from entering the interrupt vector, so
+// the paused IOP reports the breakpoint address as its pc.
+bool iopStoppedOnBreakpoint = false;
+
 alignas(16) psxRegisters psxRegs;
 
 void psxReset()
@@ -46,6 +51,7 @@ void psxReset()
 	psxRegs.iopCycleEE = -1;
 	psxRegs.iopCycleEECarry = 0;
 	psxRegs.iopNextEventCycle = psxRegs.cycle + 4;
+	iopStoppedOnBreakpoint = false;
 
 	psxHwReset();
 	PSXCLK = 36864000;
@@ -226,6 +232,14 @@ __ri void iopEventTest()
 		iopEventTestIsActive = true;
 		_psxTestInterrupts();
 		iopEventTestIsActive = false;
+	}
+
+	// The IOP stopped on a breakpoint: leave its pc there. A pending interrupt is taken by the
+	// first event test after execution resumes.
+	if (iopStoppedOnBreakpoint)
+	{
+		iopStoppedOnBreakpoint = false;
+		return;
 	}
 
 	if ((psxHu32(HW_ICTRL) != 0) && ((psxHu32(HW_ISTAT) & psxHu32(HW_IMASK)) != 0))

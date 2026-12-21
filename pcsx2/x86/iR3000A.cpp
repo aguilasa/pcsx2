@@ -196,6 +196,8 @@ static const void* iopEnterRecompiledCode = nullptr;
 static const void* iopExitRecompiledCode = nullptr;
 static const void* iopUnmappedRecLUTPage = nullptr;
 
+extern bool iopStoppedOnBreakpoint;
+
 static void recEventTest()
 {
 	_cpuEventTest_Shared();
@@ -1368,6 +1370,7 @@ static bool psxDynarecCheckBreakpoint()
 
 	CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_IOP);
 	VMManager::SetPaused(true);
+	iopStoppedOnBreakpoint = true;
 
 	// Exit the EE too.
 	Cpu->ExitExecution();
@@ -1395,6 +1398,7 @@ static bool psxDynarecMemcheck(size_t i)
 
 	CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_IOP);
 	VMManager::SetPaused(true);
+	iopStoppedOnBreakpoint = true;
 
 	// Exit the EE too.
 	Cpu->ExitExecution();
