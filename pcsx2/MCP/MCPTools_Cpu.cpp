@@ -3,8 +3,14 @@
 
 #include "MCP/MCPTools.h"
 
+#include "DebugTools/BiosDebugData.h"
+#include "DebugTools/Breakpoints.h"
 #include "DebugTools/Debug.h"
 #include "DebugTools/DebugInterface.h"
+#include "DebugTools/DisassemblyManager.h"
+#include "DebugTools/MIPSAnalyst.h"
+#include "DebugTools/MipsStackWalk.h"
+#include "DebugTools/SymbolGuardian.h"
 #include "MTVU.h"
 #include "R3000A.h"
 #include "R5900.h"
@@ -18,10 +24,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -681,6 +690,522 @@ namespace MCP
 			AddString(result, result, "value", FormatValue(after, bits));
 			return ToolResult::Structured(std::move(result));
 		}
+
+		// Disassembly, stepping and the call stack reuse what the debugger window
+		// uses: DisassemblyManager for the text of each line, MIPSAnalyst for
+		// where an instruction goes next and MipsStackWalk for the call stack, so
+		// the answers match what the debugger shows for the same machine state.
+		//
+		// A step is what the debugger window's step buttons do: a temporary
+		// breakpoint where the CPU is expected next, then a resume. The machine
+		// runs (both CPUs) until that CPU reaches the breakpoint, which pauses it.
+
+		constexpr s64 MAX_DISASSEMBLY_LINES = 256;
+		constexpr s64 DEFAULT_DISASSEMBLY_LINES = 16;
+		constexpr s64 MAX_STEP_WAIT_MS = 10000;
+		constexpr s64 DEFAULT_STEP_WAIT_MS = 2000;
+		constexpr s64 PAUSE_AFTER_TIMEOUT_MS = 2000;
+		constexpr auto STEP_POLL_INTERVAL = std::chrono::milliseconds(2);
+
+		DebugInterface& DebuggerOf(CPU cpu)
+		{
+			if (cpu == CPU::EE)
+				return r5900Debug;
+			return r3000Debug;
+		}
+
+		BreakPointCpu BreakPointCpuOf(CPU cpu)
+		{
+			return (cpu == CPU::EE) ? BREAKPOINT_EE : BREAKPOINT_IOP;
+		}
+
+		std::string FormatAddress(u32 address)
+		{
+			return fmt::format("0x{:08x}", address);
+		}
+
+		std::optional<ToolResult> ReadInteger(const Value& arguments, const char* name, s64 min, s64 max, s64 fallback, s64* value)
+		{
+			const auto it = arguments.FindMember(name);
+			if (it == arguments.MemberEnd())
+			{
+				*value = fallback;
+				return std::nullopt;
+			}
+			if (!it->value.IsInt64() || it->value.GetInt64() < min || it->value.GetInt64() > max)
+				return ToolResult::Error(fmt::format("'{}' has to be a whole number from {} to {}.", name, min, max));
+
+			*value = it->value.GetInt64();
+			return std::nullopt;
+		}
+
+		// Reads the optional address argument `name`: "0x" and 1 to 8 hexadecimal digits.
+		std::optional<ToolResult> ReadAddress(const Value& arguments, const char* name, std::optional<u32>* address)
+		{
+			std::optional<std::string_view> text;
+			if (std::optional<ToolResult> refused = ReadString(arguments, name, false, &text))
+				return refused;
+			if (!text.has_value())
+			{
+				address->reset();
+				return std::nullopt;
+			}
+
+			const std::string_view digits = (text->size() > 2) ? text->substr(2) : std::string_view();
+			const bool prefixed = (text->size() > 2 && (*text)[0] == '0' && ((*text)[1] == 'x' || (*text)[1] == 'X'));
+			std::optional<u32> parsed;
+			std::string_view rest;
+			if (prefixed && digits.size() <= 8 && (digits.front() != '+' && digits.front() != '-'))
+				parsed = StringUtil::FromChars<u32>(digits, 16, &rest);
+			if (!parsed.has_value() || !rest.empty())
+			{
+				return ToolResult::Error(fmt::format(
+					"'{}' has to be a hexadecimal string of 1 to 8 digits starting with 0x, such as \"0x00100000\"; got '{}'.",
+					name, Clip(*text)));
+			}
+
+			*address = parsed;
+			return std::nullopt;
+		}
+
+		// Memory that can hold code. Hardware registers are left out: reading
+		// some of them changes the hardware's state.
+		bool IsCodeAddress(CPU cpu, u32 address)
+		{
+			if (cpu == CPU::EE)
+				return (address >> 28) != 1 && r5900Debug.isValidAddress(address);
+
+			const u32 physical = address & 0x1fffffff;
+			if ((physical >= 0x1d000000 && physical < 0x1e000000) || (physical >= 0x1f400000 && physical < 0x1fa00000))
+				return false;
+			return r3000Debug.isValidAddress(address);
+		}
+
+		// A DisassemblyManager owns the entries it builds; it has no destructor
+		// that frees them.
+		struct Disassembler
+		{
+			DisassemblyManager manager;
+
+			explicit Disassembler(DebugInterface& debug) { manager.setCpu(&debug); }
+			~Disassembler() { manager.clear(); }
+			Disassembler(const Disassembler&) = delete;
+			Disassembler& operator=(const Disassembler&) = delete;
+		};
+
+		// The instruction column of the debugger's disassembly view, without its
+		// trailing marks: the mnemonic padded to 8 characters, a space, the
+		// operands.
+		std::string LineText(const DisassemblyLineInfo& line)
+		{
+			std::string text = fmt::format("{:<8} {}", line.name, line.params);
+			while (!text.empty() && text.back() == ' ')
+				text.pop_back();
+			return text;
+		}
+
+		// On the CPU thread.
+		std::string InstructionText(CPU cpu, u32 address)
+		{
+			if (!IsCodeAddress(cpu, address))
+				return {};
+			Disassembler disassembler(DebuggerOf(cpu));
+			DisassemblyLineInfo line;
+			disassembler.manager.getLine(address, true, line);
+			return LineText(line);
+		}
+
+		struct DisassembledLine
+		{
+			u32 address = 0;
+			u32 size = 0;
+			std::string code;
+			std::string mnemonic;
+			std::string operands;
+			std::string text;
+			bool conditional = false;
+			bool condition_met = false;
+		};
+
+		ToolResult Disassemble(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu", "address", "count"}))
+				return std::move(*refused);
+
+			CPU cpu = CPU::EE;
+			if (std::optional<ToolResult> refused = ReadCPU(arguments, &cpu))
+				return std::move(*refused);
+
+			std::optional<u32> address;
+			if (std::optional<ToolResult> refused = ReadAddress(arguments, "address", &address))
+				return std::move(*refused);
+			if (address.has_value() && (*address % 4) != 0)
+				return ToolResult::Error(fmt::format("'address' {} is not a multiple of 4: instructions are 4-byte aligned.", FormatAddress(*address)));
+
+			s64 count = 0;
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "count", 1, MAX_DISASSEMBLY_LINES, DEFAULT_DISASSEMBLY_LINES, &count))
+				return std::move(*refused);
+
+			VMState state = VMState::Shutdown;
+			u32 pc = 0;
+			u32 start = 0;
+			bool readable = false;
+			std::string function;
+			std::vector<DisassembledLine> lines;
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (!HasMachine(state))
+					return;
+
+				DebugInterface& debug = DebuggerOf(cpu);
+				pc = debug.getPC();
+				start = address.value_or(pc);
+				readable = IsCodeAddress(cpu, start);
+				if (!readable)
+					return;
+
+				function = debug.GetSymbolGuardian().FunctionOverlappingAddress(start).name;
+
+				Disassembler disassembler(debug);
+				u32 at = start;
+				for (s64 i = 0; i < count && IsCodeAddress(cpu, at); i++)
+				{
+					DisassemblyLineInfo info;
+					disassembler.manager.getLine(at, true, info);
+					if (info.totalSize == 0)
+						break;
+
+					DisassembledLine& line = lines.emplace_back();
+					line.address = at;
+					line.size = info.totalSize;
+					for (u32 offset = 0; offset < info.totalSize; offset += 4)
+					{
+						if (!line.code.empty())
+							line.code += ' ';
+						line.code += fmt::format("{:08x}", debug.Read32((at + offset) & ~3u));
+					}
+					line.mnemonic = info.name;
+					line.operands = info.params;
+					line.text = LineText(info);
+					line.conditional = (at == pc && info.info.isConditional);
+					line.condition_met = info.info.conditionMet;
+
+					if (at + info.totalSize < at)
+						break;
+					at += info.totalSize;
+				}
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!HasMachine(state))
+				return NoMachine(state);
+			if (!readable)
+			{
+				return ToolResult::Error(fmt::format(
+					"{} is not code memory of the {}: it is unmapped or a hardware register.", FormatAddress(start), CPUName(cpu)));
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			AddString(result, result, "cpu", CPUName(cpu));
+			AddString(result, result, "state", GetVMStateName(state));
+			AddString(result, result, "pc", FormatAddress(pc));
+			AddString(result, result, "address", FormatAddress(start));
+			AddString(result, result, "function", function);
+			Value out(rapidjson::kArrayType);
+			for (const DisassembledLine& line : lines)
+			{
+				Value entry(rapidjson::kObjectType);
+				AddString(result, entry, "address", FormatAddress(line.address));
+				entry.AddMember("size", line.size, allocator);
+				AddString(result, entry, "code", line.code);
+				AddString(result, entry, "mnemonic", line.mnemonic);
+				AddString(result, entry, "operands", line.operands);
+				AddString(result, entry, "text", line.text);
+				entry.AddMember("is_pc", line.address == pc, allocator);
+				if (line.conditional)
+					entry.AddMember("condition_met", line.condition_met, allocator);
+				out.PushBack(entry, allocator);
+			}
+			result.AddMember("lines", out, allocator);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		// On the CPU thread. The call stack of the thread the CPU is running, the
+		// way the debugger's stack view finds it; without one, a best effort
+		// from the registers.
+		std::vector<MipsStackWalk::StackFrame> CallStack(DebugInterface& debug, std::optional<u32>* thread_id)
+		{
+			std::unique_ptr<BiosThread> running;
+			for (std::unique_ptr<BiosThread>& thread : debug.GetThreadList())
+			{
+				if (thread->Status() == ThreadStatus::THS_RUN)
+				{
+					running = std::move(thread);
+					break;
+				}
+			}
+			if (running)
+				*thread_id = running->TID();
+			else
+				thread_id->reset();
+			return debug.StackTrace(running.get());
+		}
+
+		struct Frame
+		{
+			MipsStackWalk::StackFrame frame;
+			std::string function;
+			std::string instruction;
+		};
+
+		ToolResult GetBacktrace(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu"}))
+				return std::move(*refused);
+
+			CPU cpu = CPU::EE;
+			if (std::optional<ToolResult> refused = ReadCPU(arguments, &cpu))
+				return std::move(*refused);
+
+			VMState state = VMState::Shutdown;
+			u32 pc = 0;
+			std::optional<u32> thread_id;
+			std::vector<Frame> frames;
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (!HasMachine(state))
+					return;
+
+				DebugInterface& debug = DebuggerOf(cpu);
+				pc = debug.getPC();
+				for (const MipsStackWalk::StackFrame& walked : CallStack(debug, &thread_id))
+				{
+					Frame& frame = frames.emplace_back();
+					frame.frame = walked;
+					frame.function = debug.GetSymbolGuardian().FunctionStartingAtAddress(walked.entry).name;
+					frame.instruction = InstructionText(cpu, walked.pc);
+				}
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!HasMachine(state))
+				return NoMachine(state);
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			AddString(result, result, "cpu", CPUName(cpu));
+			AddString(result, result, "state", GetVMStateName(state));
+			AddString(result, result, "pc", FormatAddress(pc));
+			if (thread_id.has_value())
+				result.AddMember("thread", *thread_id, allocator);
+			else
+				result.AddMember("thread", Value(rapidjson::kNullType), allocator);
+			Value out(rapidjson::kArrayType);
+			for (const Frame& frame : frames)
+			{
+				Value entry(rapidjson::kObjectType);
+				AddString(result, entry, "entry", FormatAddress(frame.frame.entry));
+				AddString(result, entry, "function", frame.function);
+				AddString(result, entry, "pc", FormatAddress(frame.frame.pc));
+				AddString(result, entry, "instruction", frame.instruction);
+				AddString(result, entry, "sp", FormatAddress(frame.frame.sp));
+				entry.AddMember("stack_size", frame.frame.stackSize, allocator);
+				out.PushBack(entry, allocator);
+			}
+			result.AddMember("frames", out, allocator);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		enum class StepKind
+		{
+			Into,
+			Over,
+			Out,
+		};
+
+		// On the CPU thread, paused. Where the step's temporary breakpoint goes,
+		// the same address the debugger window's step buttons choose.
+		std::optional<u32> StepTarget(DebugInterface& debug, StepKind kind, std::string* refusal)
+		{
+			const u32 pc = debug.getPC();
+
+			if (kind == StepKind::Out)
+			{
+				std::optional<u32> thread_id;
+				const std::vector<MipsStackWalk::StackFrame> frames = CallStack(debug, &thread_id);
+				if (frames.size() < 2)
+				{
+					*refusal = "There is no caller to return to: the call stack has only the current function.";
+					return std::nullopt;
+				}
+				return frames[1].pc;
+			}
+
+			const MIPSAnalyst::MipsOpcodeInfo info = MIPSAnalyst::GetOpcodeInfo(&debug, pc);
+			u32 target = pc + 4;
+			if (info.isSyscall)
+			{
+				// The handler returns to the instruction after the syscall; step
+				// into follows it into the exception vector.
+				target = (kind == StepKind::Into) ? info.branchTarget : pc + 4;
+			}
+			else if (info.isBranch)
+			{
+				if (!info.isConditional)
+				{
+					// A call is stepped over with its delay slot.
+					target = (kind == StepKind::Over && info.isLinkedBranch) ? pc + 8 : info.branchTarget;
+				}
+				else
+				{
+					target = info.conditionMet ? info.branchTarget : pc + 8;
+				}
+			}
+			return target;
+		}
+
+		enum class StepWait
+		{
+			Paused,
+			TimedOut,
+			Stopped,
+			Unavailable,
+		};
+
+		StepWait WaitForPause(const MCPServer& server, s64 timeout_ms, VMState* state)
+		{
+			using Clock = std::chrono::steady_clock;
+			const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+			for (;;)
+			{
+				if (!server.RunOnCPUThread([state]() { *state = VMManager::GetState(); }))
+					return StepWait::Unavailable;
+				if (*state == VMState::Paused)
+					return StepWait::Paused;
+				if (!HasMachine(*state))
+					return StepWait::Stopped;
+
+				const Clock::time_point now = Clock::now();
+				if (now >= deadline)
+					return StepWait::TimedOut;
+				std::this_thread::sleep_for(std::min<Clock::duration>(deadline - now, STEP_POLL_INTERVAL));
+			}
+		}
+
+		ToolResult Step(const MCPServer& server, const Value& arguments, StepKind kind)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu", "timeout_ms"}))
+				return std::move(*refused);
+
+			CPU cpu = CPU::EE;
+			if (std::optional<ToolResult> refused = ReadCPU(arguments, &cpu))
+				return std::move(*refused);
+
+			s64 timeout_ms = 0;
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "timeout_ms", 1, MAX_STEP_WAIT_MS, DEFAULT_STEP_WAIT_MS, &timeout_ms))
+				return std::move(*refused);
+
+			VMState state = VMState::Shutdown;
+			u32 from = 0;
+			u32 target = 0;
+			bool started = false;
+			std::string refusal;
+			bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (state != VMState::Paused)
+					return;
+
+				DebugInterface& debug = DebuggerOf(cpu);
+				from = debug.getPC();
+				const std::optional<u32> where = StepTarget(debug, kind, &refusal);
+				if (!where.has_value())
+					return;
+
+				target = *where;
+				const BreakPointCpu breakpoint_cpu = BreakPointCpuOf(cpu);
+				CBreakPoints::SetBreakpointTriggered(false, BREAKPOINT_IOP_AND_EE);
+				// A breakpoint at the current instruction must not stop the step
+				// before it begins.
+				CBreakPoints::SetSkipFirst(breakpoint_cpu, from);
+				CBreakPoints::AddBreakPoint(breakpoint_cpu, target, true, true, true);
+				VMManager::SetPaused(false);
+				started = true;
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!HasMachine(state))
+				return NoMachine(state);
+			if (state != VMState::Paused)
+				return ToolResult::Error("Stepping works only while the machine is paused: call pause first.");
+			if (!started)
+				return ToolResult::Error(refusal);
+
+			StepWait outcome = WaitForPause(server, timeout_ms, &state);
+			if (outcome == StepWait::Unavailable)
+				return CPUThreadUnavailable();
+			if (outcome == StepWait::Stopped)
+				return ToolResult::Error("The virtual machine stopped during the step.");
+
+			const bool timed_out = (outcome == StepWait::TimedOut);
+			if (timed_out)
+			{
+				ran = server.RunOnCPUThread([]() {
+					if (VMManager::GetState() == VMState::Running)
+						VMManager::SetPaused(true);
+				});
+				if (!ran)
+					return CPUThreadUnavailable();
+				outcome = WaitForPause(server, PAUSE_AFTER_TIMEOUT_MS, &state);
+				if (outcome == StepWait::Unavailable)
+					return CPUThreadUnavailable();
+				if (outcome == StepWait::Stopped)
+					return ToolResult::Error("The virtual machine stopped during the step.");
+			}
+
+			// Once paused the step's breakpoint is removed and, as after any
+			// breakpoint, the instruction each CPU stopped at is skipped by the
+			// breakpoint check when the machine runs again.
+			u32 pc = 0;
+			std::string instruction;
+			ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				CBreakPoints::ClearTemporaryBreakPoints();
+				CBreakPoints::SetBreakpointTriggered(false, BREAKPOINT_IOP_AND_EE);
+				if (state != VMState::Paused)
+					return;
+				CBreakPoints::SetSkipFirst(BREAKPOINT_EE, r5900Debug.getPC());
+				CBreakPoints::SetSkipFirst(BREAKPOINT_IOP, r3000Debug.getPC());
+				pc = DebuggerOf(cpu).getPC();
+				instruction = InstructionText(cpu, pc);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!HasMachine(state))
+				return ToolResult::Error("The virtual machine stopped during the step.");
+			if (state != VMState::Paused)
+			{
+				return ToolResult::Error(fmt::format(
+					"The {} did not reach {} within {} ms and the machine could not be paused afterwards; it is {}.",
+					CPUName(cpu), FormatAddress(target), timeout_ms, GetVMStateName(state)));
+			}
+			if (timed_out)
+			{
+				return ToolResult::Error(fmt::format(
+					"The {} did not reach {} within {} ms. The machine was paused at pc {} instead and the step's breakpoint was removed.",
+					CPUName(cpu), FormatAddress(target), timeout_ms, FormatAddress(pc)));
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			AddString(result, result, "cpu", CPUName(cpu));
+			AddString(result, result, "state", GetVMStateName(state));
+			AddString(result, result, "previous_pc", FormatAddress(from));
+			AddString(result, result, "target", FormatAddress(target));
+			AddString(result, result, "pc", FormatAddress(pc));
+			result.AddMember("reached", pc == target, result.GetAllocator());
+			AddString(result, result, "instruction", instruction);
+			return ToolResult::Structured(std::move(result));
+		}
 	} // namespace
 
 	void RegisterCpuTools(MCPServer& server)
@@ -729,8 +1254,97 @@ namespace MCP
 			[&server](const Value& arguments) { return WriteRegisterTool(server, arguments); },
 		});
 
+		tools.push_back({
+			"disassemble",
+			"Disassemble code",
+			"Turns the machine code of the EE or the IOP ('cpu') into assembly text, the same lines the PCSX2 debugger's "
+			"disassembly view shows, including the function names it puts in place of call targets. Starts at 'address' "
+			"(a multiple of 4), or at the CPU's program counter when it is left out, and answers up to 'count' lines. "
+			"A line is usually one instruction (4 bytes); a line the debugger shows as a pseudo-instruction that "
+			"combines two instructions, such as li, is 8 bytes. Each line has 'address', 'size' in bytes, 'code' (the "
+			"32-bit words, in hexadecimal), 'mnemonic', 'operands', 'text' (the mnemonic padded to 8 characters, a space, "
+			"the operands) and 'is_pc'; the line at the program counter of a conditional branch also has "
+			"'condition_met', whether the branch will be taken. Also answers 'pc', the start 'address' and 'function', "
+			"the name of the function the start address is in (empty when unknown). Stops early at the end of code "
+			"memory; an address that is unmapped or a hardware register is refused. Works while the machine is running "
+			"(a snapshot at a frame boundary) or paused. Changes nothing.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("cpu":{{"type":"string","enum":["ee","iop"],"description":"Which processor."}},)"
+						R"("address":{{"type":"string","pattern":"^0[xX][0-9a-fA-F]{{1,8}}$",)"
+						R"("description":"First address, in hexadecimal. Default: the program counter."}},)"
+						R"("count":{{"type":"integer","minimum":1,"maximum":{},"default":{},"description":"How many lines."}}}},)"
+						R"("required":["cpu"],"additionalProperties":false}})",
+				MAX_DISASSEMBLY_LINES, DEFAULT_DISASSEMBLY_LINES),
+			[&server](const Value& arguments) { return Disassemble(server, arguments); },
+		});
+
+		const std::string step_schema = fmt::format(R"({{"type":"object","properties":{{)"
+													R"("cpu":{{"type":"string","enum":["ee","iop"],"description":"Which processor steps."}},)"
+													R"("timeout_ms":{{"type":"integer","minimum":1,"maximum":{},"default":{},)"
+													R"("description":"Longest wait for the step to finish, in milliseconds."}}}},)"
+													R"("required":["cpu"],"additionalProperties":false}})",
+			MAX_STEP_WAIT_MS, DEFAULT_STEP_WAIT_MS);
+		const char* const step_common =
+			" Only allowed while the machine is paused: call pause first. The step runs the whole machine (both CPUs) until "
+			"the chosen one reaches the next stop and pauses it there; when that takes longer than 'timeout_ms' the machine "
+			"is paused wherever it is and the answer is an error giving that pc. Answers 'previous_pc', 'target' (where "
+			"the step was meant to stop), 'pc' (where it stopped), 'reached' (false when something else, such as "
+			"another breakpoint or a pause from the emulator's window, stopped it first), 'instruction' (the "
+			"disassembly at 'pc') and 'state' (paused).";
+
+		tools.push_back({
+			"step_into",
+			"Step into",
+			std::string("Runs one instruction of the EE or the IOP ('cpu') and stops at the next one it executes. A jump or "
+						"branch is run together with its delay slot and stops at the instruction the branch leads to, so "
+						"a call (jal, jalr) stops at the first instruction of the called function; a syscall stops at "
+						"the exception handler.") +
+				step_common,
+			step_schema,
+			[&server](const Value& arguments) { return Step(server, arguments, StepKind::Into); },
+		});
+
+		tools.push_back({
+			"step_over",
+			"Step over",
+			std::string("Like step_into, except that a call (jal, jalr) and a syscall are run to their end: the "
+						"step stops at the instruction after the call's delay slot (the call's address + 8), or after "
+						"the syscall, instead of inside the called code.") +
+				step_common,
+			step_schema,
+			[&server](const Value& arguments) { return Step(server, arguments, StepKind::Over); },
+		});
+
+		tools.push_back({
+			"step_out",
+			"Step out",
+			std::string("Runs the EE or the IOP ('cpu') until the current function returns, stopping at the return "
+						"address in its caller, the 'pc' of the second frame get_backtrace lists. Refused when the call "
+						"stack has no caller.") +
+				step_common,
+			step_schema,
+			[&server](const Value& arguments) { return Step(server, arguments, StepKind::Out); },
+		});
+
+		tools.push_back({
+			"get_backtrace",
+			"Get the call stack",
+			"Answers the call stack of the EE or the IOP ('cpu'), worked out the way the PCSX2 debugger's stack view "
+			"does: from the program counter, the return address register and the stack pointer of the thread the CPU "
+			"is running, following the stack frames found by analysing the code. The result is a best guess. "
+			"'frames' starts with the current function; each frame has 'entry' (where the function starts) and "
+			"'function' (its name, empty when unknown), 'pc' (where it is: the current instruction in the first frame, "
+			"the return address in the others), 'instruction' (the disassembly at 'pc'), 'sp' and 'stack_size' (bytes). "
+			"Also answers 'pc' and 'thread', the id of the running thread or null when none was found. Works while the "
+			"machine is running (a snapshot at a frame boundary) or paused. Changes nothing.",
+			R"({"type":"object","properties":{)"
+			R"("cpu":{"type":"string","enum":["ee","iop"],"description":"Which processor."}},)"
+			R"("required":["cpu"],"additionalProperties":false})",
+			[&server](const Value& arguments) { return GetBacktrace(server, arguments); },
+		});
+
 		std::string error;
 		if (!server.RegisterTools(std::move(tools), &error))
-			Console.Error(fmt::format("MCP: Failed to register the CPU register tools: {}", error));
+			Console.Error(fmt::format("MCP: Failed to register the CPU tools: {}", error));
 	}
 } // namespace MCP

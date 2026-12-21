@@ -26,10 +26,10 @@ namespace MCP
 		return ToolResult::Error("The emulator could not run the request: the MCP server is stopping.");
 	}
 
-	// Emulator and virtual machine status.
+	// Emulator status and control of the virtual machine's execution.
 	void RegisterSystemTools(MCPServer& server);
 
-	// Registers of the EE and IOP CPUs.
+	// Registers, disassembly, stepping and call stack of the EE and IOP CPUs.
 	void RegisterCpuTools(MCPServer& server);
 
 	// Memory of the EE and IOP.
