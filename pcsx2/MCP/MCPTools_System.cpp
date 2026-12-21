@@ -208,14 +208,21 @@ namespace MCP
 
 		// Polls the machine until it is paused, it goes away, or `timeout_ms`
 		// passes. Each poll goes through RunOnCPUThread(), which also ends the wait
-		// as soon as the server starts stopping.
-		WaitOutcome WaitUntilPaused(const MCPServer& server, s64 timeout_ms, Execution* execution)
+		// as soon as the server starts stopping. With `reason`, the poll that
+		// finds the machine paused also writes there why it paused.
+		WaitOutcome WaitUntilPaused(const MCPServer& server, s64 timeout_ms, Execution* execution,
+			rapidjson::Document* reason = nullptr)
 		{
 			using Clock = std::chrono::steady_clock;
 			const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
 			for (;;)
 			{
-				if (!server.RunOnCPUThread([execution]() { *execution = ReadExecution(); }))
+				const bool ran = server.RunOnCPUThread([execution, reason]() {
+					*execution = ReadExecution();
+					if (reason && execution->state == VMState::Paused)
+						WritePauseReason(*reason, reason->GetAllocator());
+				});
+				if (!ran)
 					return WaitOutcome::Unavailable;
 
 				if (execution->state == VMState::Paused)
@@ -354,10 +361,17 @@ namespace MCP
 				return std::move(*refused);
 
 			Execution after;
-			switch (WaitUntilPaused(server, timeout_ms, &after))
+			rapidjson::Document reason;
+			switch (WaitUntilPaused(server, timeout_ms, &after, &reason))
 			{
 				case WaitOutcome::Paused:
-					return ExecutionResult(after);
+				{
+					rapidjson::Document result(rapidjson::kObjectType);
+					AddString(result, "state", GetVMStateName(after.state));
+					result.AddMember("frame", after.frame, result.GetAllocator());
+					result.AddMember("reason", rapidjson::Value(reason, result.GetAllocator()), result.GetAllocator());
+					return ToolResult::Structured(std::move(result));
+				}
 				case WaitOutcome::TimedOut:
 					return ToolResult::Error(fmt::format(
 						"Timed out after {} ms: the machine is still {} (frame {}).", timeout_ms, GetVMStateName(after.state), after.frame));
@@ -443,10 +457,17 @@ namespace MCP
 			"wait_for_pause",
 			"Wait until paused",
 			"Blocks until the virtual machine is paused, for at most 'timeout_ms' milliseconds, then answers 'state' "
-			"(paused) and 'frame'. Answers at once when it is already paused. Useful after advance_frames ran out of "
-			"time, or to wait for a pause made in the emulator's window. When the time runs out the answer is an error "
-			"telling the state the machine is in; the machine itself is not touched. Fails at once when no game is "
-			"running.",
+			"(paused), 'frame' and 'reason', why it paused. Answers at once when it is already paused. Useful to wait "
+			"for a breakpoint or watchpoint, after advance_frames ran out of time, or for a pause made in the "
+			"emulator's window. 'reason' has 'kind' and a readable 'description'. Kinds: \"breakpoint\" ('cpu', the "
+			"breakpoint's 'address', 'pc' where the CPU stopped, 'condition'); \"watchpoint\" ('cpu', the watched "
+			"'address', 'size' and 'type', 'condition', 'access' read or write, 'access_address' and 'access_size' of "
+			"the access, 'value' (what a store is about to write, in hexadecimal, or null for a load or a store that "
+			"merges with memory such as swl), 'pc', and 'instruction_address' and 'instruction' of the load or "
+			"store, which has not run yet); \"step\" (a step tool stopped, 'cpu' and 'pc'); \"requested\" (pause, "
+			"advance_frames, the emulator's window, or anything else that is not a breakpoint). When the time runs out "
+			"the answer is an error telling the state the machine is in; the machine itself is not touched. Fails at "
+			"once when no game is running.",
 			fmt::format(R"({{"type":"object","properties":{{)"
 						R"("timeout_ms":{{"type":"integer","minimum":1,"maximum":{},)"
 						R"("description":"Longest wait, in milliseconds."}}}},)"

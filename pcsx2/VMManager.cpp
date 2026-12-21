@@ -281,6 +281,11 @@ void VMManager::SetState(VMState state)
 	SetTimerResolutionIncreased(state == VMState::Running);
 	s_state.store(state, std::memory_order_release);
 
+	if (state == VMState::Paused && old_state != VMState::Paused)
+		MCP::OnMachinePaused();
+	else if (state == VMState::Running && old_state == VMState::Paused)
+		MCP::OnMachineResumed();
+
 	if (state != VMState::Stopping && (state == VMState::Paused || old_state == VMState::Paused))
 	{
 		const bool paused = (state == VMState::Paused);
@@ -2830,6 +2835,10 @@ void VMManager::IdlePollUpdate()
 void VMManager::SetPaused(bool paused)
 {
 	if (!HasValidVM())
+		return;
+
+	// A watchpoint on changes lets a store that changes nothing run on.
+	if (paused && GetState() == VMState::Running && MCP::IsUnchangingWatchedStore())
 		return;
 
 	Console.WriteLn(paused ? "(VMManager) Pausing..." : "(VMManager) Resuming...");

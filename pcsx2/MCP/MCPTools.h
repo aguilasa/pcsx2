@@ -29,8 +29,27 @@ namespace MCP
 	// Emulator status and control of the virtual machine's execution.
 	void RegisterSystemTools(MCPServer& server);
 
-	// Registers, disassembly, stepping and call stack of the EE and IOP CPUs.
+	// Registers, disassembly, stepping, call stack, breakpoints and watchpoints
+	// of the EE and IOP CPUs.
 	void RegisterCpuTools(MCPServer& server);
+
+	// Breakpoint bookkeeping that VMManager calls on the CPU thread, whether or
+	// not the server runs (MCPTools_Cpu.cpp).
+	//
+	// Before a pause: true when it comes from a change watchpoint and the store
+	// about to run leaves the watched bytes as they are. The store is then let
+	// run and the machine must not pause.
+	bool IsUnchangingWatchedStore();
+
+	// Right after the machine pauses: records why (a breakpoint, a watchpoint,
+	// a step or a request) and makes the breakpoint each CPU stopped at let it
+	// run on resume. Right after it resumes: forgets the reason.
+	void OnMachinePaused();
+	void OnMachineResumed();
+
+	// On the CPU thread: sets `out` to an object telling why the machine last
+	// paused, for wait_for_pause.
+	void WritePauseReason(rapidjson::Value& out, rapidjson::Document::AllocatorType& allocator);
 
 	// Memory of the EE and IOP.
 	void RegisterMemoryTools(MCPServer& server);

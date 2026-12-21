@@ -14,6 +14,7 @@
 #include "MTVU.h"
 #include "R3000A.h"
 #include "R5900.h"
+#include "R5900OpcodeTables.h"
 #include "VMManager.h"
 #include "VU.h"
 
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -1206,7 +1208,834 @@ namespace MCP
 			AddString(result, result, "instruction", instruction);
 			return ToolResult::Structured(std::move(result));
 		}
+
+		// Breakpoints and watchpoints are the ones of CBreakPoints, the same
+		// list the debugger window shows and edits. A breakpoint stops a CPU
+		// before it runs the instruction at its address; a watchpoint stops it
+		// before a load or store that touches the watched bytes runs. Either
+		// one pauses the whole machine. Temporary breakpoints (those of the
+		// step tools and the debugger's own stepping) are left out of every
+		// tool here.
+		//
+		// Conditions are expressions of the debugger's expression parser,
+		// compiled once when they are set and evaluated by the CPU each time it
+		// reaches the breakpoint.
+
+		constexpr size_t MAX_CONDITION_LENGTH = 512;
+		constexpr s64 MAX_WATCH_SIZE = 0x02000000;
+		constexpr s64 DEFAULT_WATCH_SIZE = 4;
+
+		// The address the breakpoint code compares, for each CPU.
+		u32 BreakpointAddress(CPU cpu, u32 address)
+		{
+			return (cpu == CPU::EE) ? standardizeBreakpointAddress(address) : address;
+		}
+
+		bool IsBranchOpcode(u32 op)
+		{
+			// Syscall and eret count as branches for the disassembler but have no
+			// delay slot, as in isBranchOrJump().
+			const R5900::OPCODE& opcode = R5900::GetInstruction(op);
+			if (opcode.flags == (IS_BRANCH | BRANCHTYPE_SYSCALL) || opcode.flags == (IS_BRANCH | BRANCHTYPE_ERET))
+				return false;
+			return (opcode.flags & IS_BRANCH) != 0;
+		}
+
+		// The load or store a CPU is about to run: the instruction at its pc,
+		// or the one in the delay slot when the pc is on a branch, worked out
+		// the way the breakpoint code of the recompilers does.
+		struct MemoryAccess
+		{
+			u32 instruction_address = 0;
+			u32 op = 0;
+			bool store = false;
+			u32 address = 0;
+			u32 size = 0;
+		};
+
+		// On the CPU thread.
+		std::optional<MemoryAccess> PendingAccess(CPU cpu)
+		{
+			DebugInterface& debug = DebuggerOf(cpu);
+			const u32 pc = debug.getPC();
+			u32 at = pc;
+			if (IsBranchOpcode(debug.Read32(pc)))
+				at += 4;
+
+			const u32 op = debug.Read32(at);
+			const R5900::OPCODE& opcode = R5900::GetInstruction(op);
+			if (!(opcode.flags & IS_MEMORY))
+				return std::nullopt;
+
+			u32 bits = 0;
+			switch (opcode.flags & MEMTYPE_MASK)
+			{
+				case MEMTYPE_BYTE:
+					bits = 8;
+					break;
+				case MEMTYPE_HALF:
+					bits = 16;
+					break;
+				case MEMTYPE_WORD:
+					bits = 32;
+					break;
+				case MEMTYPE_DWORD:
+					bits = 64;
+					break;
+				case MEMTYPE_QWORD:
+					bits = 128;
+					break;
+				default:
+					return std::nullopt;
+			}
+
+			const u32 base = (op >> 21) & 0x1f;
+			u32 address = ((cpu == CPU::EE) ? cpuRegs.GPR.r[base].UL[0] : psxRegs.GPR.r[base]) + static_cast<u32>(static_cast<s16>(op));
+			if (bits == 128)
+				address &= ~0x0fu;
+
+			MemoryAccess access;
+			access.instruction_address = at;
+			access.op = op;
+			access.store = (opcode.flags & IS_STORE) != 0;
+			access.address = BreakpointAddress(cpu, address);
+			access.size = bits / 8;
+			return access;
+		}
+
+		bool Overlaps(CPU cpu, const MemCheck& check, const MemoryAccess& access)
+		{
+			const u32 start = BreakpointAddress(cpu, check.start);
+			const u32 end = BreakpointAddress(cpu, check.end);
+			return access.address < end && start < access.address + access.size;
+		}
+
+		// On the CPU thread. The enabled watchpoints the access stops at.
+		std::vector<MemCheck> WatchpointsHit(CPU cpu, const MemoryAccess& access)
+		{
+			std::vector<MemCheck> hit;
+			for (const MemCheck& check : CBreakPoints::GetMemChecks(BreakPointCpuOf(cpu)))
+			{
+				if (!(check.result & MEMCHECK_BREAK))
+					continue;
+				if (!(check.memCond & (access.store ? MEMCHECK_WRITE : MEMCHECK_READ)))
+					continue;
+				if (!Overlaps(cpu, check, access))
+					continue;
+				if (check.hasCond && !check.cond.Evaluate())
+					continue;
+				hit.push_back(check);
+			}
+			return hit;
+		}
+
+		// On the CPU thread. The bytes a store is about to write, when they
+		// come straight from one register; false for the stores that merge
+		// with memory (swl, swr, sdl, sdr) and any other.
+		bool StoredBytes(CPU cpu, const MemoryAccess& access, std::array<u8, 16>* bytes)
+		{
+			const R5900::OPCODE& opcode = R5900::GetInstruction(access.op);
+			const u32 source = (access.op >> 16) & 0x1f;
+			const std::string_view name = opcode.Name;
+			if (cpu == CPU::IOP)
+			{
+				if (name != "SB" && name != "SH" && name != "SW")
+					return false;
+				std::memcpy(bytes->data(), &psxRegs.GPR.r[source], sizeof(u32));
+				return true;
+			}
+
+			if (name == "SB" || name == "SH" || name == "SW" || name == "SD" || name == "SQ")
+				std::memcpy(bytes->data(), &cpuRegs.GPR.r[source], sizeof(GPR_reg));
+			else if (name == "SWC1")
+				std::memcpy(bytes->data(), &fpuRegs.fpr[source].UL, sizeof(u32));
+			else if (name == "SQC2")
+				std::memcpy(bytes->data(), &VU0.VF[source], sizeof(VECTOR));
+			else
+				return false;
+			return true;
+		}
+
+		// On the CPU thread, before the store runs: whether it writes a value
+		// different from the one in the watched bytes it touches.
+		bool StoreChangesWatchedBytes(CPU cpu, const MemoryAccess& access, const MemCheck& check)
+		{
+			std::array<u8, 16> bytes = {};
+			if (!StoredBytes(cpu, access, &bytes))
+				return true;
+
+			DebugInterface& debug = DebuggerOf(cpu);
+			const u32 first = std::max(access.address, BreakpointAddress(cpu, check.start));
+			const u32 end = std::min(access.address + access.size, BreakpointAddress(cpu, check.end));
+			for (u32 at = first; at < end; at++)
+			{
+				if (debug.Read8(at) != bytes[at - access.address])
+					return true;
+			}
+			return false;
+		}
+
+		bool IsWatchOnChange(const MemCheck& check)
+		{
+			return (check.memCond & MEMCHECK_WRITE) && (check.memCond & MEMCHECK_WRITE_ONCHANGE);
+		}
+
+		// On the CPU thread. The address of the breakpoint (temporary ones
+		// included when `temporary`) that stops the CPU at its current pc,
+		// either on the pc or in the delay slot of the branch there.
+		std::optional<u32> BreakpointAtPC(CPU cpu, bool temporary)
+		{
+			DebugInterface& debug = DebuggerOf(cpu);
+			const BreakPointCpu breakpoint_cpu = BreakPointCpuOf(cpu);
+			const u32 pc = debug.getPC();
+			auto is_breakpoint = [breakpoint_cpu, temporary](u32 address) {
+				return temporary ? CBreakPoints::IsTempBreakPoint(breakpoint_cpu, address) :
+								   CBreakPoints::IsAddressBreakPoint(breakpoint_cpu, address);
+			};
+			if (is_breakpoint(pc))
+				return pc;
+			if (IsBranchOpcode(debug.Read32(pc)) && is_breakpoint(pc + 4))
+				return pc + 4;
+			return std::nullopt;
+		}
+
+		std::optional<CPU> TriggeredCPU()
+		{
+			if (!CBreakPoints::GetBreakpointTriggered())
+				return std::nullopt;
+			switch (CBreakPoints::GetBreakpointTriggeredCpu())
+			{
+				case BREAKPOINT_EE:
+					return CPU::EE;
+				case BREAKPOINT_IOP:
+					return CPU::IOP;
+				default:
+					return std::nullopt;
+			}
+		}
+
+		enum class PauseKind
+		{
+			Requested,
+			Breakpoint,
+			Watchpoint,
+			Step,
+		};
+
+		// Why the machine last paused, written on the CPU thread when it pauses
+		// and read there by the tools.
+		struct PauseRecord
+		{
+			PauseKind kind = PauseKind::Requested;
+			CPU cpu = CPU::EE;
+			u32 pc = 0;
+			u32 address = 0; // Breakpoint address, or the first watched byte.
+			u32 size = 0; // Watched bytes.
+			std::string condition;
+			std::string watch_type;
+			MemoryAccess access;
+			std::string stored; // What a store is about to write, when known.
+		};
+
+		PauseRecord s_pause;
+
+		const char* WatchType(u32 condition)
+		{
+			const bool read = (condition & MEMCHECK_READ) != 0;
+			const bool write = (condition & MEMCHECK_WRITE) != 0;
+			const bool change = write && (condition & MEMCHECK_WRITE_ONCHANGE) != 0;
+			if (read && change)
+				return "read_change";
+			if (read && write)
+				return "read_write";
+			if (read)
+				return "read";
+			if (change)
+				return "change";
+			if (write)
+				return "write";
+			return "none";
+		}
+
+		std::optional<ToolResult> ReadCondition(const Value& arguments, std::optional<std::string>* condition)
+		{
+			std::optional<std::string_view> text;
+			if (std::optional<ToolResult> refused = ReadString(arguments, "condition", false, &text))
+				return refused;
+			if (!text.has_value())
+			{
+				condition->reset();
+				return std::nullopt;
+			}
+			if (text->empty() || text->size() > MAX_CONDITION_LENGTH)
+			{
+				return ToolResult::Error(fmt::format(
+					"'condition' has to be an expression of 1 to {} characters; leave it out for none.", MAX_CONDITION_LENGTH));
+			}
+			*condition = std::string(*text);
+			return std::nullopt;
+		}
+
+		// On the CPU thread.
+		bool CompileCondition(CPU cpu, const std::string& text, BreakPointCond* condition, std::string* error)
+		{
+			DebugInterface& debug = DebuggerOf(cpu);
+			condition->debug = &debug;
+			condition->expressionString = text;
+			return debug.initExpression(text.c_str(), condition->expression, *error);
+		}
+
+		std::optional<ToolResult> ReadRequiredAddress(const Value& arguments, u32* address)
+		{
+			std::optional<u32> parsed;
+			if (std::optional<ToolResult> refused = ReadAddress(arguments, "address", &parsed))
+				return refused;
+			if (!parsed.has_value())
+				return ToolResult::Error("Missing argument 'address'.");
+			*address = *parsed;
+			return std::nullopt;
+		}
+
+		ToolResult SetBreakpoint(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu", "address", "condition"}))
+				return std::move(*refused);
+
+			CPU cpu = CPU::EE;
+			if (std::optional<ToolResult> refused = ReadCPU(arguments, &cpu))
+				return std::move(*refused);
+
+			u32 address = 0;
+			if (std::optional<ToolResult> refused = ReadRequiredAddress(arguments, &address))
+				return std::move(*refused);
+			if ((address % 4) != 0)
+				return ToolResult::Error(fmt::format("'address' {} is not a multiple of 4: instructions are 4-byte aligned.", FormatAddress(address)));
+
+			std::optional<std::string> condition_text;
+			if (std::optional<ToolResult> refused = ReadCondition(arguments, &condition_text))
+				return std::move(*refused);
+
+			VMState state = VMState::Shutdown;
+			bool code = false;
+			bool replaced = false;
+			std::string error;
+			std::string instruction;
+			std::string function;
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (!HasMachine(state))
+					return;
+				code = IsCodeAddress(cpu, address);
+				if (!code)
+					return;
+
+				BreakPointCond condition;
+				if (condition_text.has_value() && !CompileCondition(cpu, *condition_text, &condition, &error))
+					return;
+
+				const BreakPointCpu breakpoint_cpu = BreakPointCpuOf(cpu);
+				for (const BreakPoint& existing : CBreakPoints::GetBreakpoints(breakpoint_cpu, false))
+					replaced |= (BreakpointAddress(cpu, existing.addr) == BreakpointAddress(cpu, address));
+
+				CBreakPoints::AddBreakPoint(breakpoint_cpu, address);
+				if (condition_text.has_value())
+					CBreakPoints::ChangeBreakPointAddCond(breakpoint_cpu, address, condition);
+				else
+					CBreakPoints::ChangeBreakPointRemoveCond(breakpoint_cpu, address);
+
+				instruction = InstructionText(cpu, address);
+				function = DebuggerOf(cpu).GetSymbolGuardian().FunctionOverlappingAddress(address).name;
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!HasMachine(state))
+				return NoMachine(state);
+			if (!code)
+			{
+				return ToolResult::Error(fmt::format(
+					"{} is not code memory of the {}: it is unmapped or a hardware register.", FormatAddress(address), CPUName(cpu)));
+			}
+			if (!error.empty())
+				return ToolResult::Error(fmt::format("'condition' is not a valid expression: {}", error));
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			AddString(result, result, "cpu", CPUName(cpu));
+			AddString(result, result, "address", FormatAddress(address));
+			if (condition_text.has_value())
+				AddString(result, result, "condition", *condition_text);
+			else
+				result.AddMember("condition", Value(rapidjson::kNullType), allocator);
+			result.AddMember("replaced", replaced, allocator);
+			AddString(result, result, "instruction", instruction);
+			AddString(result, result, "function", function);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		struct WatchKind
+		{
+			std::string_view name;
+			MemCheckCondition condition;
+		};
+
+		constexpr std::array<WatchKind, 3> WATCH_KINDS = {{
+			{"read", MEMCHECK_READ},
+			{"write", MEMCHECK_WRITE},
+			{"change", static_cast<MemCheckCondition>(MEMCHECK_WRITE | MEMCHECK_WRITE_ONCHANGE)},
+		}};
+
+		// On the CPU thread. Whether every byte of the range can be read.
+		bool IsWatchableRange(CPU cpu, u32 address, u32 size)
+		{
+			DebugInterface& debug = DebuggerOf(cpu);
+			return debug.isValidAddress(address) && debug.isValidAddress(address + size - 1);
+		}
+
+		// The watchpoint on exactly start..end, as CBreakPoints matches them.
+		const MemCheck* FindWatchpoint(CPU cpu, const std::vector<MemCheck>& checks, u32 start, u32 end)
+		{
+			for (const MemCheck& check : checks)
+			{
+				if (BreakpointAddress(cpu, check.start) == BreakpointAddress(cpu, start) &&
+					BreakpointAddress(cpu, check.end) == BreakpointAddress(cpu, end))
+					return &check;
+			}
+			return nullptr;
+		}
+
+		ToolResult SetWatchpoint(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu", "address", "size", "type", "condition"}))
+				return std::move(*refused);
+
+			CPU cpu = CPU::EE;
+			if (std::optional<ToolResult> refused = ReadCPU(arguments, &cpu))
+				return std::move(*refused);
+
+			u32 address = 0;
+			if (std::optional<ToolResult> refused = ReadRequiredAddress(arguments, &address))
+				return std::move(*refused);
+
+			s64 size = 0;
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "size", 1, MAX_WATCH_SIZE, DEFAULT_WATCH_SIZE, &size))
+				return std::move(*refused);
+			if (static_cast<u64>(address) + static_cast<u64>(size) > 0x100000000ull)
+				return ToolResult::Error(fmt::format("The range {} + {} goes past the end of the address space.", FormatAddress(address), size));
+
+			std::optional<std::string_view> type_name;
+			if (std::optional<ToolResult> refused = ReadString(arguments, "type", true, &type_name))
+				return std::move(*refused);
+			const auto kind = std::find_if(WATCH_KINDS.begin(), WATCH_KINDS.end(), [&type_name](const WatchKind& k) { return k.name == *type_name; });
+			if (kind == WATCH_KINDS.end())
+				return ToolResult::Error(fmt::format("Unknown type '{}': it has to be \"read\", \"write\" or \"change\".", Clip(*type_name)));
+
+			std::optional<std::string> condition_text;
+			if (std::optional<ToolResult> refused = ReadCondition(arguments, &condition_text))
+				return std::move(*refused);
+
+			const u32 end = address + static_cast<u32>(size);
+			VMState state = VMState::Shutdown;
+			bool watchable = false;
+			bool replaced = false;
+			std::string error;
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (!HasMachine(state))
+					return;
+				watchable = IsWatchableRange(cpu, address, static_cast<u32>(size));
+				if (!watchable)
+					return;
+
+				BreakPointCond condition;
+				if (condition_text.has_value() && !CompileCondition(cpu, *condition_text, &condition, &error))
+					return;
+
+				const BreakPointCpu breakpoint_cpu = BreakPointCpuOf(cpu);
+				const std::vector<MemCheck> checks = CBreakPoints::GetMemChecks(breakpoint_cpu);
+				if (const MemCheck* existing = FindWatchpoint(cpu, checks, address, end))
+				{
+					// Set again with exactly this type: AddMemCheck() would add it to the old one.
+					replaced = true;
+					CBreakPoints::ChangeMemCheck(breakpoint_cpu, existing->start, existing->end, kind->condition, MEMCHECK_BREAK);
+				}
+				else
+				{
+					CBreakPoints::AddMemCheck(breakpoint_cpu, address, end, kind->condition, MEMCHECK_BREAK);
+				}
+				if (condition_text.has_value())
+					CBreakPoints::ChangeMemCheckAddCond(breakpoint_cpu, address, end, condition);
+				else
+					CBreakPoints::ChangeMemCheckRemoveCond(breakpoint_cpu, address, end);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!HasMachine(state))
+				return NoMachine(state);
+			if (!watchable)
+			{
+				return ToolResult::Error(fmt::format(
+					"{} to {} is not memory of the {}.", FormatAddress(address), FormatAddress(end - 1), CPUName(cpu)));
+			}
+			if (!error.empty())
+				return ToolResult::Error(fmt::format("'condition' is not a valid expression: {}", error));
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			AddString(result, result, "cpu", CPUName(cpu));
+			AddString(result, result, "address", FormatAddress(address));
+			result.AddMember("size", static_cast<u32>(size), allocator);
+			AddString(result, result, "type", kind->name);
+			if (condition_text.has_value())
+				AddString(result, result, "condition", *condition_text);
+			else
+				result.AddMember("condition", Value(rapidjson::kNullType), allocator);
+			result.AddMember("replaced", replaced, allocator);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		// Reads the optional cpu argument of the tools that act on both CPUs
+		// when it is left out.
+		std::optional<ToolResult> ReadOptionalCPU(const Value& arguments, std::vector<CPU>* cpus)
+		{
+			if (arguments.FindMember("cpu") == arguments.MemberEnd())
+			{
+				*cpus = {CPU::EE, CPU::IOP};
+				return std::nullopt;
+			}
+			CPU cpu = CPU::EE;
+			if (std::optional<ToolResult> refused = ReadCPU(arguments, &cpu))
+				return refused;
+			*cpus = {cpu};
+			return std::nullopt;
+		}
+
+		struct ListedBreakpoint
+		{
+			CPU cpu;
+			BreakPoint breakpoint;
+			std::string instruction;
+		};
+
+		struct ListedWatchpoint
+		{
+			CPU cpu;
+			MemCheck check;
+		};
+
+		ToolResult ListBreakpoints(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu"}))
+				return std::move(*refused);
+
+			std::vector<CPU> cpus;
+			if (std::optional<ToolResult> refused = ReadOptionalCPU(arguments, &cpus))
+				return std::move(*refused);
+
+			std::vector<ListedBreakpoint> breakpoints;
+			std::vector<ListedWatchpoint> watchpoints;
+			const bool ran = server.RunOnCPUThread([&]() {
+				const bool machine = HasMachine(VMManager::GetState());
+				for (const CPU cpu : cpus)
+				{
+					for (const BreakPoint& breakpoint : CBreakPoints::GetBreakpoints(BreakPointCpuOf(cpu), false))
+						breakpoints.push_back({cpu, breakpoint, machine ? InstructionText(cpu, breakpoint.addr) : std::string()});
+					for (const MemCheck& check : CBreakPoints::GetMemChecks(BreakPointCpuOf(cpu)))
+						watchpoints.push_back({cpu, check});
+				}
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			Value out_breakpoints(rapidjson::kArrayType);
+			for (const ListedBreakpoint& listed : breakpoints)
+			{
+				const BreakPoint& breakpoint = listed.breakpoint;
+				Value entry(rapidjson::kObjectType);
+				AddString(result, entry, "cpu", CPUName(listed.cpu));
+				AddString(result, entry, "address", FormatAddress(breakpoint.addr));
+				if (breakpoint.hasCond)
+					AddString(result, entry, "condition", breakpoint.cond.expressionString);
+				else
+					entry.AddMember("condition", Value(rapidjson::kNullType), allocator);
+				entry.AddMember("enabled", breakpoint.enabled, allocator);
+				entry.AddMember("hits", breakpoint.totalHits, allocator);
+				AddString(result, entry, "instruction", listed.instruction);
+				AddString(result, entry, "description", breakpoint.description);
+				out_breakpoints.PushBack(entry, allocator);
+			}
+			Value out_watchpoints(rapidjson::kArrayType);
+			for (const ListedWatchpoint& listed : watchpoints)
+			{
+				const MemCheck& check = listed.check;
+				Value entry(rapidjson::kObjectType);
+				AddString(result, entry, "cpu", CPUName(listed.cpu));
+				AddString(result, entry, "address", FormatAddress(check.start));
+				entry.AddMember("size", check.end - check.start, allocator);
+				AddString(result, entry, "type", WatchType(check.memCond));
+				if (check.hasCond)
+					AddString(result, entry, "condition", check.cond.expressionString);
+				else
+					entry.AddMember("condition", Value(rapidjson::kNullType), allocator);
+				entry.AddMember("enabled", (check.result & MEMCHECK_BREAK) != 0, allocator);
+				entry.AddMember("hits", check.totalHits, allocator);
+				AddString(result, entry, "description", check.description);
+				out_watchpoints.PushBack(entry, allocator);
+			}
+			result.AddMember("breakpoints", out_breakpoints, allocator);
+			result.AddMember("watchpoints", out_watchpoints, allocator);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		ToolResult RemoveBreakpoint(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu", "kind", "address", "size"}))
+				return std::move(*refused);
+
+			CPU cpu = CPU::EE;
+			if (std::optional<ToolResult> refused = ReadCPU(arguments, &cpu))
+				return std::move(*refused);
+
+			std::optional<std::string_view> kind;
+			if (std::optional<ToolResult> refused = ReadString(arguments, "kind", true, &kind))
+				return std::move(*refused);
+			const bool watchpoint = (*kind == "watchpoint");
+			if (!watchpoint && *kind != "breakpoint")
+				return ToolResult::Error(fmt::format("Unknown kind '{}': it has to be \"breakpoint\" or \"watchpoint\".", Clip(*kind)));
+
+			u32 address = 0;
+			if (std::optional<ToolResult> refused = ReadRequiredAddress(arguments, &address))
+				return std::move(*refused);
+
+			s64 size = 0;
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "size", 1, MAX_WATCH_SIZE, DEFAULT_WATCH_SIZE, &size))
+				return std::move(*refused);
+			if (!watchpoint && arguments.HasMember("size"))
+				return ToolResult::Error("'size' belongs to watchpoints only; a breakpoint is named by its address.");
+
+			bool found = false;
+			const bool ran = server.RunOnCPUThread([&]() {
+				const BreakPointCpu breakpoint_cpu = BreakPointCpuOf(cpu);
+				if (watchpoint)
+				{
+					const std::vector<MemCheck> checks = CBreakPoints::GetMemChecks(breakpoint_cpu);
+					if (const MemCheck* existing = FindWatchpoint(cpu, checks, address, address + static_cast<u32>(size)))
+					{
+						found = true;
+						CBreakPoints::RemoveMemCheck(breakpoint_cpu, existing->start, existing->end);
+					}
+					return;
+				}
+
+				for (const BreakPoint& existing : CBreakPoints::GetBreakpoints(breakpoint_cpu, false))
+				{
+					if (BreakpointAddress(cpu, existing.addr) == BreakpointAddress(cpu, address))
+					{
+						found = true;
+						CBreakPoints::RemoveBreakPoint(breakpoint_cpu, existing.addr);
+						break;
+					}
+				}
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!found)
+			{
+				if (watchpoint)
+					return ToolResult::Error(fmt::format("The {} has no watchpoint on {} with size {}; list_breakpoints shows them.",
+						CPUName(cpu), FormatAddress(address), size));
+				return ToolResult::Error(fmt::format("The {} has no breakpoint at {}; list_breakpoints shows them.", CPUName(cpu), FormatAddress(address)));
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			AddString(result, result, "cpu", CPUName(cpu));
+			AddString(result, result, "kind", *kind);
+			AddString(result, result, "address", FormatAddress(address));
+			if (watchpoint)
+				result.AddMember("size", static_cast<u32>(size), result.GetAllocator());
+			result.AddMember("removed", true, result.GetAllocator());
+			return ToolResult::Structured(std::move(result));
+		}
+
+		ToolResult RemoveAllBreakpoints(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"cpu"}))
+				return std::move(*refused);
+
+			std::vector<CPU> cpus;
+			if (std::optional<ToolResult> refused = ReadOptionalCPU(arguments, &cpus))
+				return std::move(*refused);
+
+			u32 breakpoints = 0;
+			u32 watchpoints = 0;
+			const bool ran = server.RunOnCPUThread([&]() {
+				for (const CPU cpu : cpus)
+				{
+					const BreakPointCpu breakpoint_cpu = BreakPointCpuOf(cpu);
+					for (const BreakPoint& breakpoint : CBreakPoints::GetBreakpoints(breakpoint_cpu, false))
+					{
+						CBreakPoints::RemoveBreakPoint(breakpoint_cpu, breakpoint.addr);
+						breakpoints++;
+					}
+					for (const MemCheck& check : CBreakPoints::GetMemChecks(breakpoint_cpu))
+					{
+						CBreakPoints::RemoveMemCheck(breakpoint_cpu, check.start, check.end);
+						watchpoints++;
+					}
+				}
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			result.AddMember("breakpoints_removed", breakpoints, result.GetAllocator());
+			result.AddMember("watchpoints_removed", watchpoints, result.GetAllocator());
+			return ToolResult::Structured(std::move(result));
+		}
 	} // namespace
+
+	bool IsUnchangingWatchedStore()
+	{
+		const std::optional<CPU> cpu = TriggeredCPU();
+		if (!cpu.has_value() || BreakpointAtPC(*cpu, false).has_value())
+			return false;
+
+		const std::optional<MemoryAccess> access = PendingAccess(*cpu);
+		if (!access.has_value() || !access->store)
+			return false;
+
+		const std::vector<MemCheck> hit = WatchpointsHit(*cpu, *access);
+		if (hit.empty())
+			return false;
+		for (const MemCheck& check : hit)
+		{
+			if (!IsWatchOnChange(check) || StoreChangesWatchedBytes(*cpu, *access, check))
+				return false;
+		}
+
+		// The breakpoint check of the instruction lets it run on its next try.
+		CBreakPoints::SetBreakpointTriggered(false, BREAKPOINT_IOP_AND_EE);
+		CBreakPoints::SetSkipFirst(BreakPointCpuOf(*cpu), DebuggerOf(*cpu).getPC());
+		return true;
+	}
+
+	void OnMachinePaused()
+	{
+		s_pause = PauseRecord();
+		const std::optional<CPU> cpu = TriggeredCPU();
+		if (!cpu.has_value())
+			return;
+
+		s_pause.cpu = *cpu;
+		s_pause.pc = DebuggerOf(*cpu).getPC();
+		if (const std::optional<u32> temporary = BreakpointAtPC(*cpu, true))
+		{
+			s_pause.kind = PauseKind::Step;
+			s_pause.address = *temporary;
+		}
+		else if (const std::optional<u32> address = BreakpointAtPC(*cpu, false))
+		{
+			s_pause.kind = PauseKind::Breakpoint;
+			s_pause.address = *address;
+			if (const BreakPointCond* condition = CBreakPoints::GetBreakPointCondition(BreakPointCpuOf(*cpu), *address))
+				s_pause.condition = condition->expressionString;
+		}
+		else if (const std::optional<MemoryAccess> access = PendingAccess(*cpu))
+		{
+			const std::vector<MemCheck> hit = WatchpointsHit(*cpu, *access);
+			if (!hit.empty())
+			{
+				s_pause.kind = PauseKind::Watchpoint;
+				s_pause.address = hit.front().start;
+				s_pause.size = hit.front().end - hit.front().start;
+				s_pause.watch_type = WatchType(hit.front().memCond);
+				if (hit.front().hasCond)
+					s_pause.condition = hit.front().cond.expressionString;
+				s_pause.access = *access;
+				std::array<u8, 16> bytes = {};
+				if (access->store && StoredBytes(*cpu, *access, &bytes))
+				{
+					s_pause.stored = "0x";
+					for (u32 i = access->size; i > 0; i--)
+						s_pause.stored += fmt::format("{:02x}", bytes[i - 1]);
+				}
+			}
+		}
+
+		// Each CPU's stop is skipped by the breakpoint check when the machine
+		// runs again, or it would stop there at once.
+		CBreakPoints::SetSkipFirst(BREAKPOINT_EE, r5900Debug.getPC());
+		CBreakPoints::SetSkipFirst(BREAKPOINT_IOP, r3000Debug.getPC());
+	}
+
+	void OnMachineResumed()
+	{
+		s_pause = PauseRecord();
+		CBreakPoints::SetBreakpointTriggered(false, BREAKPOINT_IOP_AND_EE);
+	}
+
+	void WritePauseReason(rapidjson::Value& out, rapidjson::Document::AllocatorType& allocator)
+	{
+		out.SetObject();
+		auto add = [&out, &allocator](const char* key, std::string_view text) {
+			out.AddMember(rapidjson::StringRef(key), Value(text.data(), static_cast<rapidjson::SizeType>(text.size()), allocator), allocator);
+		};
+
+		const PauseRecord& pause = s_pause;
+		switch (pause.kind)
+		{
+			case PauseKind::Requested:
+				add("kind", "requested");
+				add("description", "Paused on request (pause, advance_frames, the emulator's window or a tool that pauses), "
+								   "not by a breakpoint.");
+				return;
+			case PauseKind::Step:
+				add("kind", "step");
+				add("cpu", CPUName(pause.cpu));
+				add("pc", FormatAddress(pause.pc));
+				add("description", fmt::format("A step of the {} stopped at {}.", CPUName(pause.cpu), FormatAddress(pause.address)));
+				return;
+			case PauseKind::Breakpoint:
+				add("kind", "breakpoint");
+				add("cpu", CPUName(pause.cpu));
+				add("address", FormatAddress(pause.address));
+				add("pc", FormatAddress(pause.pc));
+				if (pause.condition.empty())
+					out.AddMember("condition", Value(rapidjson::kNullType), allocator);
+				else
+					add("condition", pause.condition);
+				add("description", fmt::format("Breakpoint of the {} at {}{}.", CPUName(pause.cpu), FormatAddress(pause.address),
+									   (pause.address == pause.pc) ? std::string() :
+																	 fmt::format(", the delay slot of the branch at pc {}", FormatAddress(pause.pc))));
+				return;
+			case PauseKind::Watchpoint:
+				add("kind", "watchpoint");
+				add("cpu", CPUName(pause.cpu));
+				add("address", FormatAddress(pause.address));
+				out.AddMember("size", pause.size, allocator);
+				add("type", pause.watch_type);
+				if (pause.condition.empty())
+					out.AddMember("condition", Value(rapidjson::kNullType), allocator);
+				else
+					add("condition", pause.condition);
+				add("access", pause.access.store ? "write" : "read");
+				add("access_address", FormatAddress(pause.access.address));
+				out.AddMember("access_size", pause.access.size, allocator);
+				if (pause.stored.empty())
+					out.AddMember("value", Value(rapidjson::kNullType), allocator);
+				else
+					add("value", pause.stored);
+				add("pc", FormatAddress(pause.pc));
+				add("instruction_address", FormatAddress(pause.access.instruction_address));
+				add("instruction", InstructionText(pause.cpu, pause.access.instruction_address));
+				add("description", fmt::format("Watchpoint of the {} on {} ({} bytes): the {} at {} is about to {} {} byte(s) at {}.",
+									   CPUName(pause.cpu), FormatAddress(pause.address), pause.size, CPUName(pause.cpu),
+									   FormatAddress(pause.access.instruction_address), pause.access.store ? "write" : "read",
+									   pause.access.size, FormatAddress(pause.access.address)));
+				return;
+		}
+	}
 
 	void RegisterCpuTools(MCPServer& server)
 	{
@@ -1341,6 +2170,103 @@ namespace MCP
 			R"("cpu":{"type":"string","enum":["ee","iop"],"description":"Which processor."}},)"
 			R"("required":["cpu"],"additionalProperties":false})",
 			[&server](const Value& arguments) { return GetBacktrace(server, arguments); },
+		});
+
+		const char* const condition_help =
+			"Optional expression of the PCSX2 debugger's expression parser; the stop happens only when it is not zero. "
+			"Numbers are hexadecimal unless written otherwise (10 is sixteen; 0x10 works too). Registers by name (a0, "
+			"v0, sp, ra, r0-r31, f0-f31, pc, hi, lo; only their low 64 bits), [address] reads 4 bytes of memory and "
+			"[address,size] reads 1, 2, 4 or 8, and the operators of C (+ - * / % << >> & | ^ ~ ! == != < <= > >= && || "
+			"?:). Function and variable names of the symbol table stand for their addresses.";
+
+		tools.push_back({
+			"set_breakpoint",
+			"Set a breakpoint",
+			"Sets an execution breakpoint: the machine pauses when the chosen CPU ('cpu', \"ee\" or \"iop\") is about to "
+			"run the instruction at 'address', before it runs. With 'condition' it pauses only when the expression is "
+			"true at that moment. A breakpoint already at that address is replaced, with this condition or none. "
+			"Breakpoints stay until removed, through pauses and resets; they are shared with the PCSX2 debugger window. "
+			"The address has to be a multiple of 4 in the CPU's code memory. Works while the machine is running or "
+			"paused; a running machine keeps running. After a breakpoint pauses the machine, wait_for_pause tells which "
+			"one, and resume carries on without stopping again at the same instruction. Answers 'cpu', 'address', "
+			"'condition' (null for none), 'replaced', 'instruction' (the disassembly at the address) and 'function'. "
+			"A condition that does not parse is refused.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("cpu":{{"type":"string","enum":["ee","iop"],"description":"Which processor."}},)"
+						R"("address":{{"type":"string","pattern":"^0[xX][0-9a-fA-F]{{1,8}}$","description":"Instruction address, in hexadecimal."}},)"
+						R"("condition":{{"type":"string","minLength":1,"maxLength":{},"description":"{}"}}}},)"
+						R"("required":["cpu","address"],"additionalProperties":false}})",
+				MAX_CONDITION_LENGTH, condition_help),
+			[&server](const Value& arguments) { return SetBreakpoint(server, arguments); },
+		});
+
+		tools.push_back({
+			"set_watchpoint",
+			"Set a watchpoint",
+			"Sets a memory watchpoint on 'size' bytes from 'address' of the chosen CPU's address space ('cpu'): the "
+			"machine pauses when that CPU is about to run a load or store instruction that touches any of those bytes, "
+			"before the access happens. 'type' says which accesses stop it: \"read\" (loads), \"write\" (stores) or "
+			"\"change\" (stores that would write a value different from the one in the watched bytes). Only the CPU's "
+			"own load and store instructions are watched: DMA transfers and the MCP's write_memory do not stop it. "
+			"With 'condition' it stops only when the expression is true. A watchpoint on the same address and size is "
+			"replaced. They stay until removed and are shared with the PCSX2 debugger window. The EE treats an address "
+			"and its mirrors (such as 0x00100000 and 0x80100000) as the same; the IOP compares addresses as written. "
+			"After a watchpoint pauses the machine, wait_for_pause tells which one, the address accessed and the pc "
+			"of the instruction. Works while the machine is running or paused. Answers 'cpu', 'address', 'size', "
+			"'type', 'condition' (null for none) and 'replaced'.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("cpu":{{"type":"string","enum":["ee","iop"],"description":"Which processor's accesses."}},)"
+						R"("address":{{"type":"string","pattern":"^0[xX][0-9a-fA-F]{{1,8}}$","description":"First watched byte, in hexadecimal."}},)"
+						R"("size":{{"type":"integer","minimum":1,"maximum":{},"default":{},"description":"How many bytes are watched."}},)"
+						R"("type":{{"type":"string","enum":["read","write","change"],"description":"Which accesses stop the machine."}},)"
+						R"("condition":{{"type":"string","minLength":1,"maxLength":{},"description":"{}"}}}},)"
+						R"("required":["cpu","address","type"],"additionalProperties":false}})",
+				MAX_WATCH_SIZE, DEFAULT_WATCH_SIZE, MAX_CONDITION_LENGTH, condition_help),
+			[&server](const Value& arguments) { return SetWatchpoint(server, arguments); },
+		});
+
+		tools.push_back({
+			"list_breakpoints",
+			"List breakpoints and watchpoints",
+			"Lists the execution breakpoints and the memory watchpoints of the CPU named by 'cpu', or of both when it is "
+			"left out, including those set in the PCSX2 debugger window. 'breakpoints' has 'cpu', 'address', "
+			"'condition' (null for none), 'enabled', 'hits' (times it was reached with its condition true), "
+			"'instruction' and 'description'; 'watchpoints' has 'cpu', 'address', 'size', 'type' (read, write, change, "
+			"or read_write and read_change for ones made in the debugger window), 'condition', 'enabled', 'hits' (for "
+			"a change watchpoint every store counts, also one that changed nothing) and 'description'. The temporary "
+			"breakpoints of the step tools are not listed. Works with or without a game running. Changes nothing.",
+			R"({"type":"object","properties":{)"
+			R"("cpu":{"type":"string","enum":["ee","iop"],"description":"Only this processor's. Default: both."}},)"
+			R"("additionalProperties":false})",
+			[&server](const Value& arguments) { return ListBreakpoints(server, arguments); },
+		});
+
+		tools.push_back({
+			"remove_breakpoint",
+			"Remove a breakpoint or watchpoint",
+			"Removes one breakpoint or watchpoint of the CPU 'cpu'. 'kind' is \"breakpoint\", named by its 'address', "
+			"or \"watchpoint\", named by its 'address' and 'size' (default 4) as list_breakpoints shows them. Fails "
+			"when there is no such breakpoint or watchpoint. Answers what was removed.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("cpu":{{"type":"string","enum":["ee","iop"],"description":"Which processor."}},)"
+						R"("kind":{{"type":"string","enum":["breakpoint","watchpoint"],"description":"What to remove."}},)"
+						R"("address":{{"type":"string","pattern":"^0[xX][0-9a-fA-F]{{1,8}}$","description":"Its address, in hexadecimal."}},)"
+						R"("size":{{"type":"integer","minimum":1,"maximum":{},"default":{},"description":"Watched bytes of a watchpoint."}}}},)"
+						R"("required":["cpu","kind","address"],"additionalProperties":false}})",
+				MAX_WATCH_SIZE, DEFAULT_WATCH_SIZE),
+			[&server](const Value& arguments) { return RemoveBreakpoint(server, arguments); },
+		});
+
+		tools.push_back({
+			"remove_all_breakpoints",
+			"Remove all breakpoints and watchpoints",
+			"Removes every execution breakpoint and memory watchpoint of the CPU named by 'cpu', or of both when it is "
+			"left out, those of the PCSX2 debugger window included. A paused machine stays paused. Answers "
+			"'breakpoints_removed' and 'watchpoints_removed', how many there were.",
+			R"({"type":"object","properties":{)"
+			R"("cpu":{"type":"string","enum":["ee","iop"],"description":"Only this processor's. Default: both."}},)"
+			R"("additionalProperties":false})",
+			[&server](const Value& arguments) { return RemoveAllBreakpoints(server, arguments); },
 		});
 
 		std::string error;
