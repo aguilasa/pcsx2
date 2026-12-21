@@ -374,6 +374,7 @@
     <ClCompile Include="MCP\MCPServer.cpp" />
     <ClCompile Include="MCP\MCPTools_Cpu.cpp" />
     <ClCompile Include="MCP\MCPTools_Memory.cpp" />
+    <ClCompile Include="MCP\MCPTools_State.cpp" />
     <ClCompile Include="MCP\MCPTools_System.cpp" />
     <ClCompile Include="PINE.cpp" />
     <ClCompile Include="FW.cpp" />

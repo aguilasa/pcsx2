@@ -54,11 +54,16 @@ namespace MCP
 	// Memory of the EE and IOP.
 	void RegisterMemoryTools(MCPServer& server);
 
+	// Save states: saving, loading, listing and removing them by slot or by
+	// file, undoing the last load, and the screenshot a state carries.
+	void RegisterStateTools(MCPServer& server);
+
 	// Every group. Called once on a server that is not running yet.
 	inline void RegisterAllTools(MCPServer& server)
 	{
 		RegisterSystemTools(server);
 		RegisterCpuTools(server);
 		RegisterMemoryTools(server);
+		RegisterStateTools(server);
 	}
 } // namespace MCP

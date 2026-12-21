@@ -821,6 +821,9 @@
     <ClCompile Include="MCP\MCPTools_Memory.cpp">
       <Filter>System\MCP</Filter>
     </ClCompile>
+    <ClCompile Include="MCP\MCPTools_State.cpp">
+      <Filter>System\MCP</Filter>
+    </ClCompile>
     <ClCompile Include="MCP\MCPTools_System.cpp">
       <Filter>System\MCP</Filter>
     </ClCompile>

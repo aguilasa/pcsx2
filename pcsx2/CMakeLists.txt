@@ -845,6 +845,7 @@ set(pcsx2MCPSources
 	MCP/MCPServer.cpp
 	MCP/MCPTools_Cpu.cpp
 	MCP/MCPTools_Memory.cpp
+	MCP/MCPTools_State.cpp
 	MCP/MCPTools_System.cpp)
 
 # MCP headers
