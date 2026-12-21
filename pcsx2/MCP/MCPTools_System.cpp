@@ -3,15 +3,23 @@
 
 #include "MCP/MCPTools.h"
 
+#include "Achievements.h"
 #include "BuildVersion.h"
+#include "Counters.h"
 #include "VMManager.h"
 
 #include "common/Console.h"
 
 #include "fmt/format.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <initializer_list>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace MCP
@@ -90,6 +98,277 @@ namespace MCP
 			AddString(result, "emulator_version", BuildVersion::GitRev);
 			return ToolResult::Structured(std::move(result));
 		}
+
+		// Execution control. Every change of the machine's state is made on the CPU
+		// thread, the thread the GUI's own pause, resume and reset requests run on.
+		//
+		// The frame number reported is g_FrameCount: the vsync counter that frame
+		// advance steps by (one vsync, one frame), that a reset sets back to zero
+		// and that save states carry. It is read on the CPU thread.
+
+		// Longest a handler waits for the machine to pause. Handlers run one at a
+		// time, so this is also the longest the server stays busy with one call.
+		constexpr s64 MAX_WAIT_MS = 10000;
+		constexpr s64 MAX_ADVANCE_FRAMES = 600;
+		constexpr s64 DEFAULT_ADVANCE_WAIT_MS = 5000;
+		constexpr auto PAUSE_POLL_INTERVAL = std::chrono::milliseconds(5);
+
+		struct Execution
+		{
+			VMState state = VMState::Shutdown;
+			u32 frame = 0;
+		};
+
+		// On the CPU thread.
+		Execution ReadExecution()
+		{
+			return Execution{VMManager::GetState(), static_cast<u32>(g_FrameCount)};
+		}
+
+		ToolResult ExecutionResult(const Execution& execution)
+		{
+			rapidjson::Document result(rapidjson::kObjectType);
+			AddString(result, "state", GetVMStateName(execution.state));
+			result.AddMember("frame", execution.frame, result.GetAllocator());
+			return ToolResult::Structured(std::move(result));
+		}
+
+		// Pause, resume and frame advance only act on a machine that is running or
+		// paused: changing the state of one that is starting, resetting or
+		// stopping would cancel what it is doing.
+		bool IsControllable(VMState state)
+		{
+			return (state == VMState::Running || state == VMState::Paused);
+		}
+
+		ToolResult NotControllable(VMState state)
+		{
+			if (state == VMState::Shutdown)
+				return ToolResult::Error("No game is running: start one first.");
+
+			return ToolResult::Error(fmt::format(
+				"The virtual machine is {}; this works only while it is running or paused. Try again shortly.",
+				GetVMStateName(state)));
+		}
+
+		std::string_view ArgumentName(const Value& name)
+		{
+			const std::string_view text(name.GetString(), name.GetStringLength());
+			return text.substr(0, 64);
+		}
+
+		// Refuses an argument the tool does not take, so a misspelt name is not
+		// silently ignored.
+		std::optional<ToolResult> RejectUnknownArguments(const Value& arguments, std::initializer_list<std::string_view> known)
+		{
+			for (auto it = arguments.MemberBegin(); it != arguments.MemberEnd(); ++it)
+			{
+				const std::string_view name(it->name.GetString(), it->name.GetStringLength());
+				if (std::find(known.begin(), known.end(), name) != known.end())
+					continue;
+
+				if (known.size() == 0)
+					return ToolResult::Error(fmt::format("Unknown argument '{}': this tool takes no arguments.", ArgumentName(it->name)));
+
+				return ToolResult::Error(fmt::format("Unknown argument '{}'.", ArgumentName(it->name)));
+			}
+
+			return std::nullopt;
+		}
+
+		// Reads the whole-number argument `name` into `value`, `fallback` when it
+		// is absent and the argument is optional.
+		std::optional<ToolResult> ReadInteger(const Value& arguments, const char* name, s64 min, s64 max,
+			std::optional<s64> fallback, s64* value)
+		{
+			const auto it = arguments.FindMember(name);
+			if (it == arguments.MemberEnd())
+			{
+				if (!fallback.has_value())
+					return ToolResult::Error(fmt::format("Missing argument '{}', a whole number from {} to {}.", name, min, max));
+
+				*value = fallback.value();
+				return std::nullopt;
+			}
+
+			if (!it->value.IsInt64() || it->value.GetInt64() < min || it->value.GetInt64() > max)
+				return ToolResult::Error(fmt::format("'{}' has to be a whole number from {} to {}.", name, min, max));
+
+			*value = it->value.GetInt64();
+			return std::nullopt;
+		}
+
+		enum class WaitOutcome
+		{
+			Paused,
+			TimedOut,
+			Stopped,
+			Unavailable,
+		};
+
+		// Polls the machine until it is paused, it goes away, or `timeout_ms`
+		// passes. Each poll goes through RunOnCPUThread(), which also ends the wait
+		// as soon as the server starts stopping.
+		WaitOutcome WaitUntilPaused(const MCPServer& server, s64 timeout_ms, Execution* execution)
+		{
+			using Clock = std::chrono::steady_clock;
+			const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+			for (;;)
+			{
+				if (!server.RunOnCPUThread([execution]() { *execution = ReadExecution(); }))
+					return WaitOutcome::Unavailable;
+
+				if (execution->state == VMState::Paused)
+					return WaitOutcome::Paused;
+				if (execution->state == VMState::Shutdown || execution->state == VMState::Stopping)
+					return WaitOutcome::Stopped;
+
+				const Clock::time_point now = Clock::now();
+				if (now >= deadline)
+					return WaitOutcome::TimedOut;
+
+				std::this_thread::sleep_for(std::min<Clock::duration>(deadline - now, PAUSE_POLL_INTERVAL));
+			}
+		}
+
+		ToolResult SetPaused(const MCPServer& server, const Value& arguments, bool paused)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {}))
+				return std::move(*refused);
+
+			VMState before = VMState::Shutdown;
+			Execution after;
+			const bool ran = server.RunOnCPUThread([&before, &after, paused]() {
+				before = VMManager::GetState();
+				if (IsControllable(before))
+					VMManager::SetPaused(paused);
+				after = ReadExecution();
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!IsControllable(before))
+				return NotControllable(before);
+
+			// A pause requested from inside a frame lets the CPU finish the code it
+			// is running, which can still end that frame. The frame is read again
+			// once the CPU thread has come back for more work, so the number
+			// answered is the one the machine stays on.
+			if (paused && !server.RunOnCPUThread([&after]() { after = ReadExecution(); }))
+				return CPUThreadUnavailable();
+
+			return ExecutionResult(after);
+		}
+
+		ToolResult Reset(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {}))
+				return std::move(*refused);
+
+			VMState before = VMState::Shutdown;
+			bool accepted = false;
+			Execution after;
+			const bool ran = server.RunOnCPUThread([&before, &accepted, &after]() {
+				before = VMManager::GetState();
+				if (before == VMState::Resetting)
+					accepted = true;
+				else if (IsControllable(before))
+					accepted = VMManager::RequestReset();
+				after = ReadExecution();
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (before != VMState::Resetting && !IsControllable(before))
+				return NotControllable(before);
+			if (!accepted)
+				return ToolResult::Error("The reset was cancelled: the memory card is being written. Try again shortly.");
+
+			return ExecutionResult(after);
+		}
+
+		ToolResult AdvanceFrames(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"count", "timeout_ms"}))
+				return std::move(*refused);
+
+			s64 count = 0;
+			s64 timeout_ms = 0;
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "count", 1, MAX_ADVANCE_FRAMES, 1, &count))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused =
+					ReadInteger(arguments, "timeout_ms", 1, MAX_WAIT_MS, DEFAULT_ADVANCE_WAIT_MS, &timeout_ms))
+				return std::move(*refused);
+
+			VMState before = VMState::Shutdown;
+			bool hardcore = false;
+			u32 first_frame = 0;
+			const bool ran = server.RunOnCPUThread([&before, &hardcore, &first_frame, count]() {
+				before = VMManager::GetState();
+				if (!IsControllable(before))
+					return;
+
+				// FrameAdvance() refuses quietly in hardcore mode, it only shows a message.
+				hardcore = Achievements::IsHardcoreModeActive();
+				if (hardcore)
+					return;
+
+				first_frame = static_cast<u32>(g_FrameCount);
+				VMManager::FrameAdvance(static_cast<u32>(count));
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!IsControllable(before))
+				return NotControllable(before);
+			if (hardcore)
+				return ToolResult::Error("Frame advance is not allowed while RetroAchievements hardcore mode is active.");
+
+			Execution after;
+			switch (WaitUntilPaused(server, timeout_ms, &after))
+			{
+				case WaitOutcome::Paused:
+					break;
+				case WaitOutcome::TimedOut:
+					return ToolResult::Error(fmt::format(
+						"The machine did not finish advancing {} frame(s) within {} ms (now at frame {}). It goes on "
+						"and pauses by itself when done; wait_for_pause waits for that.",
+						count, timeout_ms, after.frame));
+				case WaitOutcome::Stopped:
+					return ToolResult::Error("The virtual machine stopped while advancing frames.");
+				case WaitOutcome::Unavailable:
+					return CPUThreadUnavailable();
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			AddString(result, "state", GetVMStateName(after.state));
+			result.AddMember("previous_frame", first_frame, result.GetAllocator());
+			result.AddMember("frame", after.frame, result.GetAllocator());
+			return ToolResult::Structured(std::move(result));
+		}
+
+		ToolResult WaitForPause(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"timeout_ms"}))
+				return std::move(*refused);
+
+			s64 timeout_ms = 0;
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "timeout_ms", 1, MAX_WAIT_MS, std::nullopt, &timeout_ms))
+				return std::move(*refused);
+
+			Execution after;
+			switch (WaitUntilPaused(server, timeout_ms, &after))
+			{
+				case WaitOutcome::Paused:
+					return ExecutionResult(after);
+				case WaitOutcome::TimedOut:
+					return ToolResult::Error(fmt::format(
+						"Timed out after {} ms: the machine is still {} (frame {}).", timeout_ms, GetVMStateName(after.state), after.frame));
+				case WaitOutcome::Stopped:
+					return NotControllable(after.state);
+				case WaitOutcome::Unavailable:
+					break;
+			}
+
+			return CPUThreadUnavailable();
+		}
 	} // namespace
 
 	void RegisterSystemTools(MCPServer& server)
@@ -108,6 +387,72 @@ namespace MCP
 			"is the PCSX2 build. Takes no arguments and changes nothing.",
 			{},
 			[&server](const Value&) { return GetStatus(server); },
+		});
+
+		tools.push_back({
+			"pause",
+			"Pause emulation",
+			"Freezes the virtual machine where it is; nothing is lost and resume carries on from there. Pausing a "
+			"machine that is already paused changes nothing. Answers 'state' (paused) and 'frame', the number of "
+			"video frames (vsyncs) emulated since the last boot or reset. Fails when no game is running, or while "
+			"the machine is starting, resetting or stopping. Takes no arguments.",
+			{},
+			[&server](const Value& arguments) { return SetPaused(server, arguments, true); },
+		});
+
+		tools.push_back({
+			"resume",
+			"Resume emulation",
+			"Lets a paused virtual machine run again. Resuming one that is already running changes nothing. Answers "
+			"'state' (running) and 'frame', the number of video frames emulated since the last boot or reset. Fails "
+			"when no game is running, or while the machine is starting, resetting or stopping. Takes no arguments.",
+			{},
+			[&server](const Value& arguments) { return SetPaused(server, arguments, false); },
+		});
+
+		tools.push_back({
+			"reset",
+			"Reset the console",
+			"Restarts the emulated console as if its reset button were pressed: the game boots again from the "
+			"start, and unsaved progress in it is lost. A paused machine is reset at once and stays paused; a running "
+			"one answers 'state' resetting and is back to running a moment later. 'frame' counts again from 0 after "
+			"the reset. Refused while the memory card is being written, and when no game is running. Takes no "
+			"arguments.",
+			{},
+			[&server](const Value& arguments) { return Reset(server, arguments); },
+		});
+
+		tools.push_back({
+			"advance_frames",
+			"Advance frames",
+			"Runs the virtual machine for 'count' video frames (vsyncs) and pauses it again, then answers "
+			"'previous_frame' and 'frame', the frame number before and after, and 'state' (paused). Works on a paused "
+			"or a running machine; a running one is paused at the end. Waits at most 'timeout_ms' for the frames to "
+			"be emulated; when that runs out the answer is an error, and the machine still pauses by itself once the "
+			"frames are done. Not allowed in RetroAchievements hardcore mode.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("count":{{"type":"integer","minimum":1,"maximum":{},"default":1,"description":"How many frames to run."}},)"
+						R"("timeout_ms":{{"type":"integer","minimum":1,"maximum":{},"default":{},)"
+						R"("description":"Longest wait for the frames, in milliseconds."}}}},)"
+						R"("additionalProperties":false}})",
+				MAX_ADVANCE_FRAMES, MAX_WAIT_MS, DEFAULT_ADVANCE_WAIT_MS),
+			[&server](const Value& arguments) { return AdvanceFrames(server, arguments); },
+		});
+
+		tools.push_back({
+			"wait_for_pause",
+			"Wait until paused",
+			"Blocks until the virtual machine is paused, for at most 'timeout_ms' milliseconds, then answers 'state' "
+			"(paused) and 'frame'. Answers at once when it is already paused. Useful after advance_frames ran out of "
+			"time, or to wait for a pause made in the emulator's window. When the time runs out the answer is an error "
+			"telling the state the machine is in; the machine itself is not touched. Fails at once when no game is "
+			"running.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("timeout_ms":{{"type":"integer","minimum":1,"maximum":{},)"
+						R"("description":"Longest wait, in milliseconds."}}}},)"
+						R"("required":["timeout_ms"],"additionalProperties":false}})",
+				MAX_WAIT_MS),
+			[&server](const Value& arguments) { return WaitForPause(server, arguments); },
 		});
 
 		std::string error;
