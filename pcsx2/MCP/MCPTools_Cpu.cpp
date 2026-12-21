@@ -951,7 +951,19 @@ namespace MCP
 				*thread_id = running->TID();
 			else
 				thread_id->reset();
-			return debug.StackTrace(running.get());
+			std::vector<MipsStackWalk::StackFrame> frames = debug.StackTrace(running.get());
+			if (frames.empty())
+			{
+				// The walk stops before its first frame when the CPU sits on the
+				// running thread's entry point: the current function starts at
+				// the pc and has not moved the stack pointer yet.
+				MipsStackWalk::StackFrame& current = frames.emplace_back();
+				current.entry = debug.getPC();
+				current.pc = current.entry;
+				current.sp = debug.getRegister(0, 29);
+				current.stackSize = 0;
+			}
+			return frames;
 		}
 
 		struct Frame
@@ -2161,7 +2173,8 @@ namespace MCP
 			"Answers the call stack of the EE or the IOP ('cpu'), worked out the way the PCSX2 debugger's stack view "
 			"does: from the program counter, the return address register and the stack pointer of the thread the CPU "
 			"is running, following the stack frames found by analysing the code. The result is a best guess. "
-			"'frames' starts with the current function; each frame has 'entry' (where the function starts) and "
+			"'frames' starts with the current function and is never empty: on a thread's entry point it holds that "
+			"one function, with 'stack_size' 0; each frame has 'entry' (where the function starts) and "
 			"'function' (its name, empty when unknown), 'pc' (where it is: the current instruction in the first frame, "
 			"the return address in the others), 'instruction' (the disassembly at 'pc'), 'sp' and 'stack_size' (bytes). "
 			"Also answers 'pc' and 'thread', the id of the running thread or null when none was found. Works while the "
