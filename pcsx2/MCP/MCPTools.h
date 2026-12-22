@@ -58,7 +58,7 @@ namespace MCP
 	// file, undoing the last load, and the screenshot a state carries.
 	void RegisterStateTools(MCPServer& server);
 
-	// Screenshots of the running game and controller input.
+	// Screenshots of the running game, video capture and controller input.
 	void RegisterInputTools(MCPServer& server);
 
 	// The game list, booting a game, and the running game and its disc.
