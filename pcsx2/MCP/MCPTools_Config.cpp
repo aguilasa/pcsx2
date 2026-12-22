@@ -223,6 +223,40 @@ namespace MCP
 			return values;
 		}
 
+		// The key as the file spells it, for a key matched without regard to
+		// case. Settings lock held.
+		std::string StoredKeyName(const std::vector<std::pair<std::string, std::string>>& entries, const std::string& key)
+		{
+			for (const auto& [name, value] : entries)
+			{
+				if (StringUtil::compareNoCase(name, key))
+					return name;
+			}
+			return key;
+		}
+
+		// The section as the file spells it. The settings interface has no list
+		// of its sections, so the name comes from the file as last saved.
+		// Settings lock held.
+		std::string StoredSectionName(const SettingsInterface* base, const std::string& section)
+		{
+			const INISettingsInterface* ini = dynamic_cast<const INISettingsInterface*>(base);
+			if (!ini)
+				return section;
+			const std::optional<std::string> data = FileSystem::ReadFileToString(ini->GetFileName().c_str());
+			CSimpleIniA file(false, true, true);
+			if (!data.has_value() || file.LoadData(data->data(), data->size()) < 0)
+				return section;
+			CSimpleIniA::TNamesDepend names;
+			file.GetAllSections(names);
+			for (const CSimpleIniA::Entry& name : names)
+			{
+				if (StringUtil::compareNoCase(name.pItem, section))
+					return name.pItem;
+			}
+			return section;
+		}
+
 		// The value the emulator uses for a key: the base setting, unless the
 		// running game's own settings or an input profile override it.
 		std::string EffectiveValue(const std::string& section, const std::string& key)
@@ -421,6 +455,10 @@ namespace MCP
 					}
 
 					previous = values.front();
+					// The file keeps the spelling it has: writing under the
+					// client's spelling would replace the line with it.
+					*key = StoredKeyName(entries, *key);
+					*section = StoredSectionName(base, *section);
 					const ValueKind old_kind = KindOf(previous);
 					if (!Fits(old_kind, KindOf(value)))
 					{
