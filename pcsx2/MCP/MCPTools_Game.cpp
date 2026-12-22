@@ -5,6 +5,8 @@
 
 #include "CDVD/CDVD.h"
 #include "CDVD/CDVDcommon.h"
+#include "CDVD/IsoFileFormats.h"
+#include "CDVD/IsoReader.h"
 #include "GameDatabase.h"
 #include "GameList.h"
 #include "VMManager.h"
@@ -18,7 +20,9 @@
 #include "fmt/format.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstring>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -36,6 +40,14 @@ namespace MCP
 		constexpr u32 DEFAULT_GAME_PAGE = 100;
 		constexpr u32 MAX_GAME_PAGE = 500;
 		constexpr size_t MAX_TEXT_ARGUMENT = 4096;
+
+		// Reading the disc: the most bytes one call answers (before base64), the
+		// most sectors one call reads, and the largest directory listed.
+		constexpr u32 MAX_FILE_READ = 1024 * 1024;
+		constexpr u32 MAX_SECTOR_READ = 512;
+		constexpr u32 MAX_DIRECTORY_BYTES = 1024 * 1024;
+		constexpr u32 DATA_SECTOR_BYTES = 2048;
+		constexpr u32 RAW_SECTOR_BYTES = 2352;
 
 		std::string_view Clip(std::string_view text)
 		{
@@ -696,6 +708,609 @@ namespace MCP
 			WriteDisc(info, result);
 			return ToolResult::Structured(std::move(result));
 		}
+
+		std::string ToBase64(const u8* data, size_t size)
+		{
+			static constexpr char DIGITS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+			std::string text;
+			text.reserve(((size + 2) / 3) * 4);
+			for (size_t pos = 0; pos < size; pos += 3)
+			{
+				const size_t left = std::min<size_t>(size - pos, 3);
+				u32 group = static_cast<u32>(data[pos]) << 16;
+				if (left > 1)
+					group |= static_cast<u32>(data[pos + 1]) << 8;
+				if (left > 2)
+					group |= data[pos + 2];
+
+				text.push_back(DIGITS[(group >> 18) & 0x3F]);
+				text.push_back(DIGITS[(group >> 12) & 0x3F]);
+				text.push_back(left > 1 ? DIGITS[(group >> 6) & 0x3F] : '=');
+				text.push_back(left > 2 ? DIGITS[group & 0x3F] : '=');
+			}
+
+			return text;
+		}
+
+		// One file or folder of the disc's ISO 9660 file system.
+		struct DiscEntry
+		{
+			std::string name;
+			bool directory = false;
+			bool hidden = false;
+			u32 sector = 0;
+			u32 size = 0;
+			IsoReader::ISODirectoryEntryDateTime recorded = {};
+		};
+
+		// A disc image opened a second time, on its own, with the emulator's
+		// image reader (plain ISO, CHD, CSO, gzip and the rest), read only. The
+		// emulated drive keeps its own handle and is never read through here, so
+		// a read in the middle of the game's own disc access cannot disturb it.
+		// The sector layout follows the emulated drive's: the 2048 data bytes of
+		// a sector start 24 bytes into its full 2352-byte form.
+		class DiscImage
+		{
+		public:
+			bool Open(const std::string& path, std::string* message)
+			{
+				Error error;
+				if (!m_iso.Open(path, &error))
+				{
+					*message = fmt::format("PCSX2 could not open '{}' as a disc image: {}", path, error.GetDescription());
+					return false;
+				}
+
+				// An image with no ISO 9660 volume at sector 16 is taken by the
+				// reader as an audio disc: there is no file system to read.
+				if (m_iso.GetType() != ISOTYPE_CD && m_iso.GetType() != ISOTYPE_DVD && m_iso.GetType() != ISOTYPE_DVDDL)
+				{
+					*message = fmt::format("'{}' is not a data disc image: it has no ISO 9660 volume.", path);
+					return false;
+				}
+
+				return true;
+			}
+
+			u32 GetSectorCount() const { return m_iso.GetBlockCount(); }
+
+			// `out` takes DATA_SECTOR_BYTES, or RAW_SECTOR_BYTES when `raw`.
+			bool ReadSector(u32 sector, bool raw, u8* out)
+			{
+				if (sector >= m_iso.GetBlockCount())
+					return false;
+
+				// The reader writes the block where it belongs in a full sector,
+				// up to 2448 bytes for images that keep the subchannel too.
+				std::array<u8, CD_FRAMESIZE_RAW> buffer = {};
+				if (m_iso.ReadSync(buffer.data(), sector) < 0)
+					return false;
+
+				if (raw)
+					std::memcpy(out, buffer.data(), RAW_SECTOR_BYTES);
+				else
+					std::memcpy(out, buffer.data() + 24, DATA_SECTOR_BYTES);
+				return true;
+			}
+
+			// The root folder, from the primary volume descriptor.
+			bool ReadRoot(DiscEntry* root, std::string* message)
+			{
+				std::array<u8, DATA_SECTOR_BYTES> sector;
+				for (u32 lsn = 16; lsn < 16 + 64; lsn++)
+				{
+					if (!ReadSector(lsn, false, sector.data()))
+						break;
+
+					IsoReader::ISOPrimaryVolumeDescriptor pvd;
+					std::memcpy(&pvd, sector.data(), sizeof(pvd));
+					if (std::memcmp(pvd.header.standard_identifier, "CD001", 5) != 0 || pvd.header.type_code == 255)
+						break;
+					if (pvd.header.type_code != 1)
+						continue;
+
+					IsoReader::ISODirectoryEntry de;
+					std::memcpy(&de, pvd.root_directory_entry, sizeof(de));
+					root->name.clear();
+					root->directory = true;
+					root->sector = de.location_le;
+					root->size = de.length_le;
+					root->recorded = de.recoding_time;
+					return true;
+				}
+
+				*message = "The disc image has no ISO 9660 primary volume descriptor.";
+				return false;
+			}
+
+			bool ListDirectory(const DiscEntry& directory, std::vector<DiscEntry>* entries, std::string* message)
+			{
+				if (directory.size > MAX_DIRECTORY_BYTES)
+				{
+					*message = fmt::format("The folder record is {} bytes, more than the {} this reads.", directory.size, MAX_DIRECTORY_BYTES);
+					return false;
+				}
+
+				constexpr u32 header = sizeof(IsoReader::ISODirectoryEntry);
+				const u32 sectors = (directory.size + DATA_SECTOR_BYTES - 1) / DATA_SECTOR_BYTES;
+				std::array<u8, DATA_SECTOR_BYTES> sector;
+				for (u32 i = 0; i < sectors; i++)
+				{
+					if (!ReadSector(directory.sector + i, false, sector.data()))
+					{
+						*message = fmt::format("Sector {} of a folder record could not be read.", directory.sector + i);
+						return false;
+					}
+
+					// Records never cross a sector; zeros pad the rest of one.
+					u32 pos = 0;
+					while (pos + header <= DATA_SECTOR_BYTES)
+					{
+						IsoReader::ISODirectoryEntry de;
+						std::memcpy(&de, sector.data() + pos, header);
+						if (de.entry_length < header || pos + de.entry_length > DATA_SECTOR_BYTES ||
+							header + de.filename_length > de.entry_length)
+						{
+							break;
+						}
+
+						const char* raw_name = reinterpret_cast<const char*>(sector.data() + pos + header);
+						pos += de.entry_length;
+
+						// A one-byte name of 0 or 1 is the folder itself or its parent.
+						if (de.filename_length == 0 || (de.filename_length == 1 && (raw_name[0] == '\0' || raw_name[0] == '\1')))
+							continue;
+
+						// The ";1" version, which the PS2 leaves out too.
+						std::string_view name(raw_name, de.filename_length);
+						name = name.substr(0, std::min(name.find(';'), name.find('\0')));
+						if (name.empty())
+							continue;
+
+						DiscEntry entry;
+						entry.name = std::string(name);
+						entry.directory = (de.flags & IsoReader::ISODirectoryEntryFlag_Directory) != 0;
+						entry.hidden = (de.flags & IsoReader::ISODirectoryEntryFlag_Hidden) != 0;
+						entry.sector = de.location_le;
+						entry.size = de.length_le;
+						entry.recorded = de.recoding_time;
+						entries->push_back(std::move(entry));
+					}
+				}
+
+				return true;
+			}
+
+			// `parts` is a path split by SplitDiscPath(); none is the root. Each
+			// name found is set to the way the disc writes it.
+			bool Locate(std::vector<std::string>* parts, DiscEntry* found, std::string* message)
+			{
+				DiscEntry current;
+				if (!ReadRoot(&current, message))
+					return false;
+
+				std::string walked;
+				for (std::string& part : *parts)
+				{
+					if (!current.directory)
+					{
+						*message = fmt::format("'{}' on the disc is a file, not a folder.", walked);
+						return false;
+					}
+
+					std::vector<DiscEntry> entries;
+					if (!ListDirectory(current, &entries, message))
+						return false;
+
+					const auto it = std::find_if(entries.begin(), entries.end(),
+						[&part](const DiscEntry& entry) { return StringUtil::compareNoCase(entry.name, part); });
+					walked += "/" + part;
+					if (it == entries.end())
+					{
+						*message = fmt::format("There is nothing at '{}' on the disc; list_disc_files shows what a folder holds.", walked);
+						return false;
+					}
+
+					part = it->name;
+					current = std::move(*it);
+				}
+
+				*found = std::move(current);
+				return true;
+			}
+
+		private:
+			InputIsoFile m_iso;
+		};
+
+		// Splits a path on the disc into its names. Both slashes separate, a
+		// leading cdrom0: or cdrom: and the ";1" version of a name are dropped,
+		// so the boot executable as get_game_info writes it is a valid path.
+		std::optional<ToolResult> SplitDiscPath(std::string_view path, const char* name, std::vector<std::string>* parts)
+		{
+			for (const std::string_view device : {"cdrom0:", "cdrom:"})
+			{
+				if (path.size() >= device.size() && StringUtil::compareNoCase(path.substr(0, device.size()), device))
+				{
+					path.remove_prefix(device.size());
+					break;
+				}
+			}
+
+			size_t start = 0;
+			while (start <= path.size())
+			{
+				size_t end = path.find_first_of("/\\", start);
+				if (end == std::string_view::npos)
+					end = path.size();
+
+				std::string_view part = path.substr(start, end - start);
+				part = part.substr(0, part.find(';'));
+				if (part == "." || part == "..")
+					return ToolResult::Error(fmt::format("'{}' cannot hold '.' or '..': give the path from the root of the disc.", name));
+				if (!part.empty())
+					parts->emplace_back(part);
+
+				start = end + 1;
+			}
+
+			return std::nullopt;
+		}
+
+		std::string JoinDiscPath(const std::vector<std::string>& parts)
+		{
+			std::string path;
+			for (const std::string& part : parts)
+				path += "/" + part;
+			return path.empty() ? std::string("/") : path;
+		}
+
+		// Opens `image` when given, otherwise the disc image in the drive of the
+		// running virtual machine.
+		std::optional<ToolResult> OpenDiscImage(const MCPServer& server, const std::optional<std::string>& image, DiscImage* disc, std::string* path)
+		{
+			if (image.has_value())
+			{
+				if (std::optional<ToolResult> refused = CheckFilePath(*image, "image"))
+					return std::move(*refused);
+				*path = *image;
+			}
+			else
+			{
+				VMState state = VMState::Shutdown;
+				CDVD_SourceType source = CDVD_SourceType::NoDisc;
+				const bool ran = server.RunOnCPUThread([&]() {
+					state = VMManager::GetState();
+					if (!IsControllable(state))
+						return;
+					source = CDVDsys_GetSourceType();
+					if (source == CDVD_SourceType::Iso)
+						*path = CDVDsys_GetFile(source);
+				});
+				if (!ran)
+					return CPUThreadUnavailable();
+				if (!IsControllable(state))
+				{
+					if (state == VMState::Shutdown)
+						return ToolResult::Error("No game is running: start one with boot, or name a disc image with 'image'.");
+					return NotControllable(state);
+				}
+				if (source == CDVD_SourceType::NoDisc)
+					return ToolResult::Error("The drive is empty: insert a disc with set_disc, or name a disc image with 'image'.");
+				if (source != CDVD_SourceType::Iso || path->empty())
+					return ToolResult::Error("The drive holds a physical disc; this reads disc images only: name one with 'image'.");
+			}
+
+			std::string message;
+			if (!disc->Open(*path, &message))
+				return ToolResult::Error(std::move(message));
+
+			return std::nullopt;
+		}
+
+		std::string FormatRecorded(const IsoReader::ISODirectoryEntryDateTime& time)
+		{
+			// The offset from GMT counts quarters of an hour.
+			const int offset = time.gmt_offset * 15;
+			const int minutes = offset < 0 ? -offset : offset;
+			return fmt::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}", 1900 + time.years_since_1900, time.month,
+				time.day, time.hour, time.minute, time.second, offset < 0 ? '-' : '+', minutes / 60, minutes % 60);
+		}
+
+		ToolResult ListDiscFiles(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"directory", "image"}))
+				return std::move(*refused);
+
+			std::optional<std::string> directory, image;
+			if (std::optional<ToolResult> refused = ReadText(arguments, "directory", &directory))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadText(arguments, "image", &image))
+				return std::move(*refused);
+
+			std::vector<std::string> parts;
+			if (std::optional<ToolResult> refused = SplitDiscPath(directory.value_or(std::string()), "directory", &parts))
+				return std::move(*refused);
+
+			DiscImage disc;
+			std::string image_path;
+			if (std::optional<ToolResult> refused = OpenDiscImage(server, image, &disc, &image_path))
+				return std::move(*refused);
+
+			DiscEntry folder;
+			std::vector<DiscEntry> entries;
+			std::string message;
+			if (!disc.Locate(&parts, &folder, &message))
+				return ToolResult::Error(std::move(message));
+			const std::string where = JoinDiscPath(parts);
+			if (!folder.directory)
+				return ToolResult::Error(fmt::format("'{}' on the disc is a file; read_disc_file reads it.", where));
+			if (!disc.ListDirectory(folder, &entries, &message))
+				return ToolResult::Error(std::move(message));
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			Allocator& allocator = result.GetAllocator();
+			Value list(rapidjson::kArrayType);
+			for (const DiscEntry& entry : entries)
+			{
+				Value item(rapidjson::kObjectType);
+				AddString(item, "name", entry.name, allocator);
+				AddString(item, "path", where == "/" ? "/" + entry.name : where + "/" + entry.name, allocator);
+				AddString(item, "type", entry.directory ? "directory" : "file", allocator);
+				item.AddMember("size_bytes", entry.size, allocator);
+				item.AddMember("sector", entry.sector, allocator);
+				item.AddMember("hidden", entry.hidden, allocator);
+				AddString(item, "recorded", FormatRecorded(entry.recorded), allocator);
+				list.PushBack(item, allocator);
+			}
+
+			AddString(result, "image", image_path, allocator);
+			AddString(result, "directory", where, allocator);
+			result.AddMember("count", static_cast<u32>(entries.size()), allocator);
+			result.AddMember("entries", list, allocator);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		ToolResult ReadDiscFile(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"file", "offset", "length", "image"}))
+				return std::move(*refused);
+
+			std::optional<std::string> file, image;
+			s64 offset = 0, length = 0;
+			if (std::optional<ToolResult> refused = ReadText(arguments, "file", &file))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadText(arguments, "image", &image))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "offset", 0, 0xFFFFFFFFll, 0, &offset))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "length", 1, MAX_FILE_READ, MAX_FILE_READ, &length))
+				return std::move(*refused);
+			if (!file.has_value())
+				return ToolResult::Error("'file' is missing: the path of the file on the disc, for example /SYSTEM.CNF.");
+
+			std::vector<std::string> parts;
+			if (std::optional<ToolResult> refused = SplitDiscPath(*file, "file", &parts))
+				return std::move(*refused);
+			if (parts.empty())
+				return ToolResult::Error("'file' names the root folder; list_disc_files lists it.");
+
+			DiscImage disc;
+			std::string image_path;
+			if (std::optional<ToolResult> refused = OpenDiscImage(server, image, &disc, &image_path))
+				return std::move(*refused);
+
+			DiscEntry entry;
+			std::string message;
+			if (!disc.Locate(&parts, &entry, &message))
+				return ToolResult::Error(std::move(message));
+			const std::string where = JoinDiscPath(parts);
+			if (entry.directory)
+				return ToolResult::Error(fmt::format("'{}' on the disc is a folder; list_disc_files lists it.", where));
+			if (static_cast<u64>(offset) > entry.size)
+			{
+				return ToolResult::Error(fmt::format(
+					"'offset' {} is past the end of '{}', which has {} bytes.", offset, where, entry.size));
+			}
+
+			// Only the sectors that hold the bytes asked for are read.
+			const u32 start = static_cast<u32>(offset);
+			const u32 count = static_cast<u32>(std::min<u64>(static_cast<u64>(length), entry.size - start));
+			std::vector<u8> data(count);
+			std::array<u8, DATA_SECTOR_BYTES> sector;
+			for (u32 done = 0; done < count;)
+			{
+				const u32 position = start + done;
+				const u32 lsn = entry.sector + position / DATA_SECTOR_BYTES;
+				if (!disc.ReadSector(lsn, false, sector.data()))
+					return ToolResult::Error(fmt::format("Sector {} of '{}' could not be read.", lsn, where));
+
+				const u32 within = position % DATA_SECTOR_BYTES;
+				const u32 take = std::min(DATA_SECTOR_BYTES - within, count - done);
+				std::memcpy(data.data() + done, sector.data() + within, take);
+				done += take;
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			Allocator& allocator = result.GetAllocator();
+			AddString(result, "image", image_path, allocator);
+			AddString(result, "file", where, allocator);
+			result.AddMember("size_bytes", entry.size, allocator);
+			result.AddMember("sector", entry.sector, allocator);
+			result.AddMember("offset", start, allocator);
+			result.AddMember("length", count, allocator);
+			result.AddMember("end_of_file", static_cast<u64>(start) + count == entry.size, allocator);
+			AddString(result, "data_base64", ToBase64(data.data(), data.size()), allocator);
+			return ToolResult::Structured(std::move(result),
+				fmt::format("{} bytes of '{}' from offset {} (the file has {}), in structuredContent.data_base64.", count, where,
+					start, entry.size));
+		}
+
+		ToolResult ReadDiscSectors(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"sector", "count", "raw", "image"}))
+				return std::move(*refused);
+
+			std::optional<std::string> image;
+			std::optional<bool> raw;
+			s64 first = 0, count = 0;
+			if (arguments.FindMember("sector") == arguments.MemberEnd())
+				return ToolResult::Error("'sector' is missing: the number of the first sector, 0 for the start of the disc.");
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "sector", 0, 0xFFFFFFFFll, 0, &first))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadInteger(arguments, "count", 1, MAX_SECTOR_READ, 1, &count))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadBoolean(arguments, "raw", &raw))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadText(arguments, "image", &image))
+				return std::move(*refused);
+
+			DiscImage disc;
+			std::string image_path;
+			if (std::optional<ToolResult> refused = OpenDiscImage(server, image, &disc, &image_path))
+				return std::move(*refused);
+
+			const u64 total = disc.GetSectorCount();
+			if (static_cast<u64>(first) + static_cast<u64>(count) > total)
+			{
+				return ToolResult::Error(fmt::format(
+					"Sectors {} to {} are past the end of the disc, which has {} sectors (0 to {}).", first, first + count - 1,
+					total, total - 1));
+			}
+
+			const bool full = raw.value_or(false);
+			const u32 size = full ? RAW_SECTOR_BYTES : DATA_SECTOR_BYTES;
+			std::vector<u8> data(static_cast<size_t>(count) * size);
+			for (s64 i = 0; i < count; i++)
+			{
+				if (!disc.ReadSector(static_cast<u32>(first + i), full, data.data() + static_cast<size_t>(i) * size))
+					return ToolResult::Error(fmt::format("Sector {} could not be read.", first + i));
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			Allocator& allocator = result.GetAllocator();
+			AddString(result, "image", image_path, allocator);
+			result.AddMember("sector", static_cast<u32>(first), allocator);
+			result.AddMember("count", static_cast<u32>(count), allocator);
+			result.AddMember("bytes_per_sector", size, allocator);
+			result.AddMember("disc_sectors", static_cast<u32>(total), allocator);
+			AddString(result, "data_base64", ToBase64(data.data(), data.size()), allocator);
+			return ToolResult::Structured(std::move(result),
+				fmt::format("{} sector{} from {}, {} bytes each, in structuredContent.data_base64.", count, count == 1 ? "" : "s",
+					first, size));
+		}
+
+		// A PS2 executable: a 32-bit little-endian ELF for MIPS.
+		std::optional<ToolResult> CheckExecutable(const std::string& path)
+		{
+			std::array<u8, 20> header = {};
+			auto fp = FileSystem::OpenManagedCFile(path.c_str(), "rb");
+			if (!fp || std::fread(header.data(), 1, header.size(), fp.get()) != header.size())
+				return ToolResult::Error(fmt::format("'{}' could not be read, or is too short to be an executable.", path));
+
+			constexpr u16 ELF_MACHINE_MIPS = 8;
+			const u16 machine = static_cast<u16>(header[18] | (header[19] << 8));
+			if (header[0] != 0x7F || header[1] != 'E' || header[2] != 'L' || header[3] != 'F')
+				return ToolResult::Error(fmt::format("'{}' is not an ELF executable.", path));
+			if (header[4] != 1 || header[5] != 1 || machine != ELF_MACHINE_MIPS)
+				return ToolResult::Error(fmt::format("'{}' is an ELF file, but not a 32-bit little-endian MIPS one as the PS2 runs.", path));
+
+			return std::nullopt;
+		}
+
+		// With a machine, as the window's Boot ELF does: VMManager::SetELFOverride()
+		// restarts it running the executable, the disc staying in the drive.
+		// Without one, a machine is started with the executable and, if given,
+		// the disc image.
+		ToolResult BootElf(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"path", "disc"}))
+				return std::move(*refused);
+
+			std::optional<std::string> path, disc;
+			if (std::optional<ToolResult> refused = ReadText(arguments, "path", &path))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadText(arguments, "disc", &disc))
+				return std::move(*refused);
+			if (!path.has_value())
+				return ToolResult::Error("'path' is missing: the absolute path of the PS2 executable (ELF) to run.");
+			if (std::optional<ToolResult> refused = CheckFilePath(*path, "path"))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = CheckExecutable(*path))
+				return std::move(*refused);
+			if (disc.has_value())
+			{
+				if (std::optional<ToolResult> refused = CheckFilePath(*disc, "disc"))
+					return std::move(*refused);
+			}
+
+			VMState before = VMState::Shutdown;
+			bool started = false;
+			VMBootResult boot_result = VMBootResult::StartupFailure;
+			Error error;
+			VMState after = VMState::Shutdown;
+			std::string title, serial, disc_path;
+			const bool ran = server.RunOnCPUThread([&]() {
+				before = VMManager::GetState();
+				if (IsControllable(before))
+				{
+					if (disc.has_value())
+						return;
+					started = VMManager::SetELFOverride(*path);
+				}
+				else if (before == VMState::Shutdown)
+				{
+					VMBootParameters params;
+					params.elf_override = *path;
+					if (disc.has_value())
+						params.filename = *disc;
+					boot_result = VMManager::Initialize(params, &error);
+					started = (boot_result == VMBootResult::StartupSuccess);
+					if (started)
+						VMManager::SetState(VMState::Running);
+				}
+				else
+				{
+					return;
+				}
+
+				after = VMManager::GetState();
+				title = VMManager::GetTitle(false);
+				serial = VMManager::GetDiscSerial();
+				disc_path = CDVDsys_GetFile(CDVDsys_GetSourceType());
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (before != VMState::Shutdown && !IsControllable(before))
+				return NotControllable(before);
+			if (IsControllable(before) && disc.has_value())
+			{
+				return ToolResult::Error(
+					"'disc' only goes with a new machine: this one keeps its disc (set_disc changes it), or shut it down first.");
+			}
+			if (!started)
+			{
+				if (before == VMState::Shutdown)
+				{
+					std::string message = BootFailureText(boot_result);
+					if (error.IsValid())
+						message += fmt::format(" {}", error.GetDescription());
+					return ToolResult::Error(std::move(message));
+				}
+				return ToolResult::Error(fmt::format("PCSX2 did not take '{}' as the executable to run.", *path));
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			Allocator& allocator = result.GetAllocator();
+			AddString(result, "state", GetVMStateName(after), allocator);
+			AddString(result, "executable", *path, allocator);
+			result.AddMember("new_machine", before == VMState::Shutdown, allocator);
+			AddString(result, "title", title, allocator);
+			AddString(result, "serial", serial, allocator);
+			AddString(result, "disc_path", disc_path, allocator);
+			return ToolResult::Structured(std::move(result));
+		}
 	} // namespace
 
 	void RegisterGameTools(MCPServer& server)
@@ -793,6 +1408,98 @@ namespace MCP
 						R"("minProperties":1,"maxProperties":1,"additionalProperties":false}})",
 				MAX_TEXT_ARGUMENT),
 			[&server](const Value& arguments) { return SetDisc(server, arguments); },
+		});
+
+		// Shared by the three tools that read the disc.
+		const std::string image_property = fmt::format(R"("image":{{"type":"string","minLength":1,"maxLength":{},)"
+													   R"("description":"Absolute path of a disc image to read instead of the disc in the drive."}})",
+			MAX_TEXT_ARGUMENT);
+
+		tools.push_back({
+			"list_disc_files",
+			"List files on the disc",
+			"Lists one folder of the ISO 9660 file system of a PS2 or PS1 disc image. 'directory' is the folder's path "
+			"on the disc, '/' (the default) for the root; either slash separates names, case does not matter, and a "
+			"leading cdrom0: is accepted. The disc is the image in the drive of the running virtual machine, or the "
+			"image at the absolute path 'image', which needs no game running. The image is opened on its own and only "
+			"read; the emulated drive is not disturbed, and a physical drive is not read. Answers 'image', "
+			"'directory', 'count' and 'entries', each with 'name' (without the ;1 version), 'path' (for read_disc_file "
+			"or this tool), 'type' (file or directory), 'size_bytes', 'sector' (the first sector, for "
+			"read_disc_sectors), 'hidden' and 'recorded' (the date the disc records, ISO 8601).",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("directory":{{"type":"string","minLength":1,"maxLength":{},"default":"/",)"
+						R"("description":"Path of the folder on the disc, for example / or /MODULES."}},{}}},)"
+						R"("additionalProperties":false}})",
+				MAX_TEXT_ARGUMENT, image_property),
+			[&server](const Value& arguments) { return ListDiscFiles(server, arguments); },
+		});
+
+		tools.push_back({
+			"read_disc_file",
+			"Read a file on the disc",
+			fmt::format("Reads bytes of one file of the ISO 9660 file system of a disc image, as list_disc_files finds "
+						"it: 'file' is its path on the disc (for example /SYSTEM.CNF, or the boot executable as "
+						"get_game_info writes it, cdrom0:\\SLUS_200.02;1). 'offset' is the first byte (0 by default, up "
+						"to the file's size) and 'length' the most bytes to answer, {} at most and by default; a long "
+						"file is read in several calls. The disc is the image in the drive of the running virtual "
+						"machine, or the image at the absolute path 'image'. Only read. Answers 'image', 'file', "
+						"'size_bytes' (the whole file), 'sector', 'offset', 'length' (bytes answered), 'end_of_file' "
+						"(true when they reach the end) and 'data_base64' (the bytes, base64).",
+				MAX_FILE_READ),
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("file":{{"type":"string","minLength":1,"maxLength":{},)"
+						R"("description":"Path of the file on the disc."}},)"
+						R"("offset":{{"type":"integer","minimum":0,"maximum":4294967295,"default":0,)"
+						R"("description":"First byte to read."}},)"
+						R"("length":{{"type":"integer","minimum":1,"maximum":{},"default":{},)"
+						R"("description":"Most bytes to read."}},{}}},)"
+						R"("required":["file"],"additionalProperties":false}})",
+				MAX_TEXT_ARGUMENT, MAX_FILE_READ, MAX_FILE_READ, image_property),
+			[&server](const Value& arguments) { return ReadDiscFile(server, arguments); },
+		});
+
+		tools.push_back({
+			"read_disc_sectors",
+			"Read disc sectors",
+			fmt::format("Reads whole sectors of a disc image by number: 'sector' is the first (0 is the start of the "
+						"disc; 16 holds the ISO 9660 volume descriptor), 'count' how many, {} at most. Each sector "
+						"answers its 2048 data bytes, or with 'raw' true its full 2352 bytes as the emulated drive reads "
+						"them (sync, header and subheader before the data; for an image that stores only the 2048 data "
+						"bytes, the rest is zero). The disc is the image in the drive of the running virtual machine, "
+						"or the image at the absolute path 'image'. Only read. Answers 'image', 'sector', 'count', "
+						"'bytes_per_sector', 'disc_sectors' (the size of the disc) and 'data_base64' (the sectors one "
+						"after the other, base64).",
+				MAX_SECTOR_READ),
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("sector":{{"type":"integer","minimum":0,"maximum":4294967295,)"
+						R"("description":"Number of the first sector."}},)"
+						R"("count":{{"type":"integer","minimum":1,"maximum":{},"default":1,)"
+						R"("description":"How many sectors to read."}},)"
+						R"("raw":{{"type":"boolean","default":false,"description":"Answer the full 2352-byte sectors."}},{}}},)"
+						R"("required":["sector"],"additionalProperties":false}})",
+				MAX_SECTOR_READ, image_property),
+			[&server](const Value& arguments) { return ReadDiscSectors(server, arguments); },
+		});
+
+		tools.push_back({
+			"boot_elf",
+			"Run a PS2 executable",
+			"Runs a PS2 executable (a 32-bit MIPS ELF file) from the host, at the absolute path 'path'. With a game "
+			"running or paused, the virtual machine restarts and runs the executable in place of the disc's own, as "
+			"the emulator's Boot ELF does; the disc stays in the drive, so the executable can read it. With no "
+			"machine, a new one starts with the executable, and with the disc image at the absolute path 'disc' in "
+			"the drive when given (the drive is empty otherwise). The BIOS start-up screens are always skipped. "
+			"Answers 'state', 'executable', 'new_machine' (false when a running machine was restarted), 'title', "
+			"'serial' and 'disc_path'; get_game_info shows the executable running a moment later. Fails when the "
+			"file is not a PS2 executable, or when 'disc' is given to a machine that already exists.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("path":{{"type":"string","minLength":1,"maxLength":{},)"
+						R"("description":"Absolute path of the ELF file on the host."}},)"
+						R"("disc":{{"type":"string","minLength":1,"maxLength":{},)"
+						R"("description":"Absolute path of a disc image for the new machine."}}}},)"
+						R"("required":["path"],"additionalProperties":false}})",
+				MAX_TEXT_ARGUMENT, MAX_TEXT_ARGUMENT),
+			[&server](const Value& arguments) { return BootElf(server, arguments); },
 		});
 
 		std::string error;
