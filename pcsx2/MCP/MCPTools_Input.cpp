@@ -149,6 +149,26 @@ namespace MCP
 										 "while paused; let at least one frame run first.");
 			}
 
+			// The GS centres the frame and never draws it smaller than the size
+			// asked for, but a vertical stretch other than 100% can make it
+			// taller (or wider): the middle of the picture is kept at that size.
+			if (scaled && (width != requested_width.value() || height != requested_height.value()))
+			{
+				const u32 out_width = std::min(width, requested_width.value());
+				const u32 out_height = std::min(height, requested_height.value());
+				const u32 left = (width - out_width) / 2;
+				const u32 top = (height - out_height) / 2;
+				std::vector<u32> cropped(static_cast<size_t>(out_width) * out_height);
+				for (u32 y = 0; y < out_height; y++)
+				{
+					std::copy_n(pixels.begin() + (static_cast<size_t>(top + y) * width + left), out_width,
+						cropped.begin() + static_cast<size_t>(y) * out_width);
+				}
+				pixels = std::move(cropped);
+				width = out_width;
+				height = out_height;
+			}
+
 			// The frame's alpha channel is the GS's, not a transparency mask.
 			for (u32& pixel : pixels)
 				pixel |= 0xFF000000u;
