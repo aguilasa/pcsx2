@@ -499,6 +499,10 @@ namespace MCP
 				if (IsPressable(binding.bind_type) && IsStickDirection(binding.generic_mapping))
 					pad.Set(binding.bind_index, 0.0f);
 			}
+			// With the diagonal scale correction on, the pad maps all directions at zero to 126 instead of the
+			// centre, so the centre is written directly.
+			const u8 center = StickCenter(pad);
+			pad.SetRawAnalogs({center, center}, {center, center});
 		}
 
 		void ReleaseEverything(PadBase& pad)
