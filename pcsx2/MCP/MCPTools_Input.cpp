@@ -3,19 +3,29 @@
 
 #include "MCP/MCPTools.h"
 
+#include "Achievements.h"
+#include "Counters.h"
+#include "Input/InputManager.h"
 #include "MTGS.h"
+#include "SIO/Pad/Pad.h"
+#include "SIO/Pad/PadBase.h"
 #include "VMManager.h"
 
 #include "common/Console.h"
 #include "common/Image.h"
+#include "common/StringUtil.h"
 
 #include "fmt/format.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -193,6 +203,928 @@ namespace MCP
 					(state == VMState::Paused) ? "paused" : "running", width, height,
 					scaled ? "" : " (internal resolution)", png->size()));
 		}
+
+		// Controller input.
+		//
+		// The tools write into the emulated controllers the way a bound key or
+		// gamepad does (Pad::SetControllerState(), here PadBase::Set() on the
+		// pad found by index), on the CPU thread, where InputManager delivers
+		// the host's input events too. Nothing is latched: the host's devices
+		// only send changes, so a button released here, or the next key event
+		// for it, gives the controller back to them.
+		//
+		// A controller is named by "pad", 1 to 8, the numbering of the [PadN]
+		// sections of the settings: 1 and 2 are the console's two ports, 3 to 5
+		// slots B to D of a multitap on port 1, 6 to 8 those of one on port 2.
+		//
+		// Buttons are named by the controller type's own binding names (Cross,
+		// Start, L2, ...). Every press goes through ApplyButton() with a value
+		// from 0 (released) to 1 (fully pressed); a press is always 1 for now.
+
+		constexpr s64 MAX_PAD_NUMBER = static_cast<s64>(Pad::NUM_CONTROLLER_PORTS);
+		constexpr size_t MAX_BUTTONS_PER_CALL = 32;
+		constexpr size_t MAX_SEQUENCE_STEPS = 256;
+		constexpr s64 MAX_INPUT_FRAMES = 600;
+		constexpr float FULL_PRESS = 1.0f;
+
+		// A timed input gives up when the frames take longer than this: a fixed
+		// margin plus what the frames would take at 10 frames per second.
+		constexpr s64 FRAME_WAIT_MARGIN_MS = 2000;
+		constexpr s64 FRAME_WAIT_PER_FRAME_MS = 100;
+		constexpr auto FRAME_POLL_INTERVAL = std::chrono::milliseconds(1);
+
+		bool IsStickDirection(GenericInputBinding binding)
+		{
+			switch (binding)
+			{
+				case GenericInputBinding::LeftStickUp:
+				case GenericInputBinding::LeftStickRight:
+				case GenericInputBinding::LeftStickDown:
+				case GenericInputBinding::LeftStickLeft:
+				case GenericInputBinding::RightStickUp:
+				case GenericInputBinding::RightStickRight:
+				case GenericInputBinding::RightStickDown:
+				case GenericInputBinding::RightStickLeft:
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		bool IsPressable(InputBindingInfo::Type type)
+		{
+			return type == InputBindingInfo::Type::Button || type == InputBindingInfo::Type::HalfAxis ||
+				   type == InputBindingInfo::Type::Axis;
+		}
+
+		// What press_buttons and friends accept: buttons and triggers, not the
+		// directions of the analog sticks, which set_analog_stick moves.
+		bool IsButton(const InputBindingInfo& binding)
+		{
+			return IsPressable(binding.bind_type) && !IsStickDirection(binding.generic_mapping);
+		}
+
+		bool HasSticks(const PadBase& pad)
+		{
+			return pad.GetType() == Pad::ControllerType::DualShock2 || pad.GetType() == Pad::ControllerType::DualShock1;
+		}
+
+		// The stick position a released stick reads as.
+		u8 StickCenter(const PadBase& pad)
+		{
+			return (pad.GetType() == Pad::ControllerType::DualShock1) ? 0x80 : Pad::ANALOG_NEUTRAL_POSITION;
+		}
+
+		// -1 .. 1 to the stick byte: -1 is 0, 0 is the centre, 1 is 255.
+		u8 AxisToByte(double axis, u8 center)
+		{
+			const double offset = (axis < 0.0) ? axis * center : axis * (255 - center);
+			return static_cast<u8>(std::clamp(std::lround(center + offset), 0l, 255l));
+		}
+
+		double ByteToAxis(u8 value, u8 center)
+		{
+			if (value < center)
+				return -static_cast<double>(center - value) / center;
+			return static_cast<double>(value - center) / (255 - center);
+		}
+
+		struct StickPosition
+		{
+			double x = 0.0;
+			double y = 0.0;
+		};
+
+		// One state of the controller in a sequence, held for `frames` frames.
+		struct InputStep
+		{
+			std::vector<std::string> buttons;
+			std::optional<StickPosition> left;
+			std::optional<StickPosition> right;
+			u32 frames = 0;
+		};
+
+		// On the CPU thread: the controller in `index` (0-based), or null with
+		// the reason in `error`.
+		PadBase* FindPad(u32 index, std::string* error)
+		{
+			const VMState state = VMManager::GetState();
+			if (state == VMState::Shutdown)
+			{
+				*error = "No game is running: start one first.";
+				return nullptr;
+			}
+			if (state != VMState::Running && state != VMState::Paused)
+			{
+				*error = "The virtual machine is starting or stopping; try again shortly.";
+				return nullptr;
+			}
+			if (!Pad::HasConnectedPad(static_cast<u8>(index)))
+			{
+				*error = fmt::format("Nothing is plugged into pad {}: its controller type is 'Not Connected' (or its "
+									 "multitap is off) in the controller settings.",
+					index + 1);
+				return nullptr;
+			}
+
+			return Pad::GetPad(static_cast<u8>(index));
+		}
+
+		std::string ButtonNames(const PadBase& pad)
+		{
+			std::string names;
+			for (const InputBindingInfo& binding : pad.GetInfo().bindings)
+			{
+				if (!IsButton(binding))
+					continue;
+				if (!names.empty())
+					names += ", ";
+				names += binding.name;
+			}
+			return names;
+		}
+
+		// On the CPU thread: the binding index of each name, or the reason one
+		// is not a button of this controller.
+		bool ResolveButtons(const PadBase& pad, const std::vector<std::string>& names, std::vector<u32>* indices, std::string* error)
+		{
+			for (const std::string& name : names)
+			{
+				const auto bindings = pad.GetInfo().bindings;
+				const auto it = std::find_if(bindings.begin(), bindings.end(),
+					[&name](const InputBindingInfo& binding) { return IsButton(binding) && StringUtil::compareNoCase(binding.name, name); });
+				if (it == bindings.end())
+				{
+					*error = fmt::format("'{}' is not a button of this {} controller. Its buttons are: {}.", Clip(name),
+						pad.GetInfo().name, ButtonNames(pad));
+					return false;
+				}
+				indices->push_back(it->bind_index);
+			}
+			return true;
+		}
+
+		// The one place a button changes. A button is only written when its
+		// state changes: on a DualShock 2, writing the pressure modifier again
+		// rescales every other button's pressure once more.
+		void ApplyButton(PadBase& pad, u32 bind_index, float value)
+		{
+			const bool pressed = pad.GetRawInput(bind_index) != 0;
+			if (pressed != (value > 0.0f))
+				pad.Set(bind_index, value);
+		}
+
+		// Moves both directions of each stick to zero, which puts the sticks
+		// back in the centre, whatever moved them.
+		void CenterSticks(PadBase& pad)
+		{
+			for (const InputBindingInfo& binding : pad.GetInfo().bindings)
+			{
+				if (IsPressable(binding.bind_type) && IsStickDirection(binding.generic_mapping))
+					pad.Set(binding.bind_index, 0.0f);
+			}
+		}
+
+		void ReleaseEverything(PadBase& pad)
+		{
+			for (const InputBindingInfo& binding : pad.GetInfo().bindings)
+			{
+				if (IsButton(binding))
+					ApplyButton(pad, binding.bind_index, 0.0f);
+			}
+			CenterSticks(pad);
+		}
+
+		void SetStick(PadBase& pad, bool left, const StickPosition& position)
+		{
+			const u8 center = StickCenter(pad);
+			const std::tuple<u8, u8> moved = {AxisToByte(position.x, center), AxisToByte(position.y, center)};
+			if (left)
+				pad.SetRawAnalogs(moved, pad.GetRawRightAnalog());
+			else
+				pad.SetRawAnalogs(pad.GetRawLeftAnalog(), moved);
+		}
+
+		// What get_controller_state answers, read on the CPU thread.
+		struct PadReading
+		{
+			u32 index = 0;
+			std::string type;
+			std::string type_name;
+			std::vector<std::pair<std::string, u8>> buttons;
+			bool has_sticks = false;
+			u8 stick_center = 0;
+			std::tuple<u8, u8> left = {};
+			std::tuple<u8, u8> right = {};
+			bool analog_light = false;
+		};
+
+		void ReadPad(u32 index, const PadBase& pad, PadReading* reading)
+		{
+			reading->index = index;
+			reading->type = pad.GetInfo().name;
+			reading->type_name = pad.GetInfo().display_name;
+			for (const InputBindingInfo& binding : pad.GetInfo().bindings)
+			{
+				if (IsButton(binding))
+					reading->buttons.emplace_back(binding.name, pad.GetRawInput(binding.bind_index));
+			}
+			reading->has_sticks = HasSticks(pad);
+			reading->stick_center = StickCenter(pad);
+			reading->left = pad.GetRawLeftAnalog();
+			reading->right = pad.GetRawRightAnalog();
+			reading->analog_light = pad.IsAnalogLightEnabled();
+		}
+
+		bool IsNeutral(const PadReading& reading)
+		{
+			for (const auto& [name, value] : reading.buttons)
+			{
+				if (value != 0)
+					return false;
+			}
+			if (!reading.has_sticks)
+				return true;
+
+			const u8 c = reading.stick_center;
+			return reading.left == std::tuple<u8, u8>(c, c) && reading.right == std::tuple<u8, u8>(c, c);
+		}
+
+		void AddStick(rapidjson::Document& result, const char* key, const std::tuple<u8, u8>& raw, u8 center)
+		{
+			auto& allocator = result.GetAllocator();
+			Value stick(rapidjson::kObjectType);
+			stick.AddMember("x", ByteToAxis(std::get<0>(raw), center), allocator);
+			stick.AddMember("y", ByteToAxis(std::get<1>(raw), center), allocator);
+			stick.AddMember("raw_x", static_cast<unsigned>(std::get<0>(raw)), allocator);
+			stick.AddMember("raw_y", static_cast<unsigned>(std::get<1>(raw)), allocator);
+			result.AddMember(rapidjson::StringRef(key), stick, allocator);
+		}
+
+		rapidjson::Document ReadingToJSON(const PadReading& reading)
+		{
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			result.AddMember("pad", reading.index + 1, allocator);
+			AddString(result, "type", reading.type, allocator);
+			AddString(result, "type_name", reading.type_name, allocator);
+
+			Value pressed(rapidjson::kArrayType);
+			Value values(rapidjson::kObjectType);
+			for (const auto& [name, value] : reading.buttons)
+			{
+				if (value != 0)
+					pressed.PushBack(Value(name.c_str(), allocator), allocator);
+				Value key(name.c_str(), allocator);
+				values.AddMember(key, Value(static_cast<unsigned>(value)), allocator);
+			}
+			result.AddMember("pressed", pressed, allocator);
+			result.AddMember("button_values", values, allocator);
+
+			if (reading.has_sticks)
+			{
+				AddStick(result, "left_stick", reading.left, reading.stick_center);
+				AddStick(result, "right_stick", reading.right, reading.stick_center);
+				result.AddMember("stick_center", static_cast<unsigned>(reading.stick_center), allocator);
+				result.AddMember("analog_mode", reading.analog_light, allocator);
+			}
+			result.AddMember("neutral", IsNeutral(reading), allocator);
+			return result;
+		}
+
+		// Argument readers, on the HTTP thread.
+
+		std::optional<ToolResult> ReadPadNumber(const Value& arguments, u32* index)
+		{
+			*index = 0;
+			const auto it = arguments.FindMember("pad");
+			if (it == arguments.MemberEnd())
+				return std::nullopt;
+			if (!it->value.IsInt64() || it->value.GetInt64() < 1 || it->value.GetInt64() > MAX_PAD_NUMBER)
+				return ToolResult::Error(fmt::format("'pad' has to be a whole number from 1 to {}.", MAX_PAD_NUMBER));
+
+			*index = static_cast<u32>(it->value.GetInt64() - 1);
+			return std::nullopt;
+		}
+
+		std::optional<ToolResult> ReadButtonList(const Value& value, std::string_view where, std::vector<std::string>* names)
+		{
+			if (!value.IsArray() || value.Empty() || value.Size() > MAX_BUTTONS_PER_CALL)
+			{
+				return ToolResult::Error(fmt::format("{} has to be a list of 1 to {} button names, such as [\"Cross\"].",
+					where, MAX_BUTTONS_PER_CALL));
+			}
+			for (const Value& name : value.GetArray())
+			{
+				if (!name.IsString() || name.GetStringLength() == 0)
+					return ToolResult::Error(fmt::format("Every entry of {} has to be a button name.", where));
+				names->emplace_back(StringOf(name));
+			}
+			return std::nullopt;
+		}
+
+		std::optional<ToolResult> ReadFrames(const Value& value, std::string_view where, u32* frames)
+		{
+			if (!value.IsInt64() || value.GetInt64() < 1 || value.GetInt64() > MAX_INPUT_FRAMES)
+				return ToolResult::Error(fmt::format("{} has to be a whole number of frames from 1 to {}.", where, MAX_INPUT_FRAMES));
+
+			*frames = static_cast<u32>(value.GetInt64());
+			return std::nullopt;
+		}
+
+		std::optional<ToolResult> ReadAxis(const Value& stick, const char* name, std::string_view where, double* axis)
+		{
+			const auto it = stick.FindMember(name);
+			if (it == stick.MemberEnd() || !it->value.IsNumber() || it->value.GetDouble() < -1.0 || it->value.GetDouble() > 1.0)
+			{
+				return ToolResult::Error(fmt::format("{} has to be a number from -1 to 1.",
+					where.empty() ? fmt::format("'{}'", name) : fmt::format("{}.{}", where, name)));
+			}
+
+			*axis = it->value.GetDouble();
+			return std::nullopt;
+		}
+
+		std::optional<ToolResult> ReadStickPosition(const Value& stick, std::string_view where, StickPosition* position)
+		{
+			if (!stick.IsObject())
+				return ToolResult::Error(fmt::format("{} has to be an object with 'x' and 'y'.", where));
+			for (auto it = stick.MemberBegin(); it != stick.MemberEnd(); ++it)
+			{
+				const std::string_view key = StringOf(it->name);
+				if (key != "x" && key != "y")
+					return ToolResult::Error(fmt::format("Unknown member '{}' in {}.", Clip(key), where));
+			}
+			if (std::optional<ToolResult> refused = ReadAxis(stick, "x", where, &position->x))
+				return refused;
+			return ReadAxis(stick, "y", where, &position->y);
+		}
+
+		// Runs a timed input on the CPU thread: apply(0), then after frames[0]
+		// frames apply(1), and so on; finish() after the last span. apply()
+		// answers an error text, empty when the controller took the input.
+		//
+		// On a running machine the frames are counted on g_FrameCount, and each
+		// change is made at the first vsync at or past its frame. On a paused
+		// machine each span is a frame advance of exactly its frames, and the
+		// machine is left paused. Whatever stops the run (a pause, a reset, a
+		// breakpoint, the time limit) calls finish() before answering.
+		struct TimedRun
+		{
+			bool was_paused = false;
+			u32 first_frame = 0;
+			u32 last_frame = 0;
+		};
+
+		std::optional<ToolResult> RunTimed(const MCPServer& server, const std::vector<u32>& frames,
+			const std::function<std::string(size_t)>& apply, const std::function<void()>& finish, TimedRun* run)
+		{
+			s64 total_frames = 0;
+			for (const u32 count : frames)
+				total_frames += count;
+			const auto deadline = std::chrono::steady_clock::now() +
+								  std::chrono::milliseconds(FRAME_WAIT_MARGIN_MS + total_frames * FRAME_WAIT_PER_FRAME_MS);
+
+			std::string error;
+			u32 target = 0;
+			u32 last_seen = 0;
+			bool ran = server.RunOnCPUThread([&]() {
+				const VMState state = VMManager::GetState();
+				if (state == VMState::Shutdown)
+				{
+					error = "No game is running: start one first.";
+					return;
+				}
+				if (state != VMState::Running && state != VMState::Paused)
+				{
+					error = "The virtual machine is starting or stopping; try again shortly.";
+					return;
+				}
+				run->was_paused = (state == VMState::Paused);
+				if (run->was_paused && Achievements::IsHardcoreModeActive())
+				{
+					error = "The machine is paused, and timed input on a paused machine advances frames, which "
+							"RetroAchievements hardcore mode does not allow. Resume it first.";
+					return;
+				}
+
+				error = apply(0);
+				if (!error.empty())
+					return;
+
+				run->first_frame = last_seen = static_cast<u32>(g_FrameCount);
+				target = last_seen + frames[0];
+				if (run->was_paused)
+					VMManager::FrameAdvance(frames[0]);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!error.empty())
+				return ToolResult::Error(std::move(error));
+
+			size_t span = 0;
+			bool done = false;
+			while (!done)
+			{
+				if (std::chrono::steady_clock::now() > deadline)
+				{
+					error = fmt::format("The {} frame(s) did not pass within {} ms (the game runs too slowly, or the "
+										"machine stopped advancing).",
+						total_frames, FRAME_WAIT_MARGIN_MS + total_frames * FRAME_WAIT_PER_FRAME_MS);
+					break;
+				}
+
+				std::this_thread::sleep_for(FRAME_POLL_INTERVAL);
+				ran = server.RunOnCPUThread([&]() {
+					const VMState state = VMManager::GetState();
+					const u32 frame = static_cast<u32>(g_FrameCount);
+					if (state != VMState::Running && state != VMState::Paused)
+					{
+						error = "The virtual machine stopped or was reset during the input.";
+						return;
+					}
+					if (frame < last_seen)
+					{
+						error = "The virtual machine was reset or a save state was loaded during the input.";
+						return;
+					}
+					last_seen = frame;
+
+					if (run->was_paused)
+					{
+						// Still advancing.
+						if (state == VMState::Running)
+							return;
+						if (frame < target)
+						{
+							error = fmt::format("The machine paused at frame {}, before the input's frame {} (a "
+												"breakpoint or a pause request).",
+								frame, target);
+							return;
+						}
+					}
+					else
+					{
+						if (state != VMState::Running)
+						{
+							error = fmt::format("The machine was paused at frame {}, before the input's frame {}.", frame, target);
+							return;
+						}
+						if (frame < target)
+							return;
+					}
+
+					span++;
+					if (span == frames.size())
+					{
+						finish();
+						run->last_frame = frame;
+						done = true;
+						return;
+					}
+
+					error = apply(span);
+					if (!error.empty())
+						return;
+					target = frame + frames[span];
+					if (run->was_paused)
+						VMManager::FrameAdvance(frames[span]);
+				});
+				if (!ran)
+					return CPUThreadUnavailable();
+				if (!error.empty())
+					break;
+			}
+
+			if (!done)
+			{
+				server.RunOnCPUThread(finish);
+				return ToolResult::Error(error + " What the input had pressed was released.");
+			}
+			return std::nullopt;
+		}
+
+		void AddTimedRun(rapidjson::Document& result, const TimedRun& run)
+		{
+			auto& allocator = result.GetAllocator();
+			result.AddMember("first_frame", run.first_frame, allocator);
+			result.AddMember("last_frame", run.last_frame, allocator);
+			result.AddMember("paused", run.was_paused, allocator);
+		}
+
+		// On the CPU thread: releases these buttons of the pad in `index`, if a
+		// controller is still there.
+		void ReleaseButtonsOf(u32 index, const std::vector<u32>& indices)
+		{
+			std::string ignored;
+			if (PadBase* pad = FindPad(index, &ignored))
+			{
+				for (const u32 bind_index : indices)
+					ApplyButton(*pad, bind_index, 0.0f);
+			}
+		}
+
+		void ReleaseEverythingOf(u32 index)
+		{
+			std::string ignored;
+			if (PadBase* pad = FindPad(index, &ignored))
+				ReleaseEverything(*pad);
+		}
+
+		ToolResult PressButtons(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"buttons", "pad", "frames"}))
+				return std::move(*refused);
+
+			u32 index = 0;
+			if (std::optional<ToolResult> refused = ReadPadNumber(arguments, &index))
+				return std::move(*refused);
+
+			const auto buttons_it = arguments.FindMember("buttons");
+			if (buttons_it == arguments.MemberEnd())
+				return ToolResult::Error("Missing argument 'buttons', the list of buttons to press, such as [\"Start\"].");
+			std::vector<std::string> names;
+			if (std::optional<ToolResult> refused = ReadButtonList(buttons_it->value, "'buttons'", &names))
+				return std::move(*refused);
+
+			std::optional<u32> frames;
+			if (const auto it = arguments.FindMember("frames"); it != arguments.MemberEnd())
+			{
+				u32 count = 0;
+				if (std::optional<ToolResult> refused = ReadFrames(it->value, "'frames'", &count))
+					return std::move(*refused);
+				frames = count;
+			}
+
+			std::vector<u32> indices;
+			std::string error;
+			PadReading reading;
+			if (!frames.has_value())
+			{
+				const bool ran = server.RunOnCPUThread([&]() {
+					PadBase* pad = FindPad(index, &error);
+					if (!pad || !ResolveButtons(*pad, names, &indices, &error))
+						return;
+					for (const u32 bind_index : indices)
+						ApplyButton(*pad, bind_index, FULL_PRESS);
+					ReadPad(index, *pad, &reading);
+				});
+				if (!ran)
+					return CPUThreadUnavailable();
+				if (!error.empty())
+					return ToolResult::Error(std::move(error));
+
+				return ToolResult::Structured(ReadingToJSON(reading));
+			}
+
+			TimedRun run;
+			const auto apply = [&](size_t) -> std::string {
+				std::string why;
+				PadBase* pad = FindPad(index, &why);
+				if (!pad)
+					return why;
+				if (indices.empty() && !ResolveButtons(*pad, names, &indices, &why))
+					return why;
+				for (const u32 bind_index : indices)
+					ApplyButton(*pad, bind_index, FULL_PRESS);
+				return {};
+			};
+			const auto finish = [&]() {
+				ReleaseButtonsOf(index, indices);
+				std::string ignored;
+				if (const PadBase* pad = FindPad(index, &ignored))
+					ReadPad(index, *pad, &reading);
+			};
+			if (std::optional<ToolResult> failed = RunTimed(server, {frames.value()}, apply, finish, &run))
+				return std::move(*failed);
+
+			rapidjson::Document result = ReadingToJSON(reading);
+			result.AddMember("held_frames", frames.value(), result.GetAllocator());
+			AddTimedRun(result, run);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		ToolResult ReleaseButtons(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"buttons", "pad"}))
+				return std::move(*refused);
+
+			u32 index = 0;
+			if (std::optional<ToolResult> refused = ReadPadNumber(arguments, &index))
+				return std::move(*refused);
+
+			std::vector<std::string> names;
+			if (const auto it = arguments.FindMember("buttons"); it != arguments.MemberEnd())
+			{
+				if (std::optional<ToolResult> refused = ReadButtonList(it->value, "'buttons'", &names))
+					return std::move(*refused);
+			}
+
+			std::string error;
+			PadReading reading;
+			const bool ran = server.RunOnCPUThread([&]() {
+				PadBase* pad = FindPad(index, &error);
+				if (!pad)
+					return;
+				if (names.empty())
+				{
+					ReleaseEverything(*pad);
+				}
+				else
+				{
+					std::vector<u32> indices;
+					if (!ResolveButtons(*pad, names, &indices, &error))
+						return;
+					for (const u32 bind_index : indices)
+						ApplyButton(*pad, bind_index, 0.0f);
+				}
+				ReadPad(index, *pad, &reading);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!error.empty())
+				return ToolResult::Error(std::move(error));
+
+			return ToolResult::Structured(ReadingToJSON(reading));
+		}
+
+		ToolResult SetAnalogStick(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"stick", "x", "y", "pad"}))
+				return std::move(*refused);
+
+			u32 index = 0;
+			if (std::optional<ToolResult> refused = ReadPadNumber(arguments, &index))
+				return std::move(*refused);
+
+			const auto stick_it = arguments.FindMember("stick");
+			if (stick_it == arguments.MemberEnd() || !stick_it->value.IsString() ||
+				(StringOf(stick_it->value) != "left" && StringOf(stick_it->value) != "right"))
+			{
+				return ToolResult::Error("'stick' has to be \"left\" or \"right\".");
+			}
+			const bool left = (StringOf(stick_it->value) == "left");
+
+			StickPosition position;
+			if (std::optional<ToolResult> refused = ReadAxis(arguments, "x", {}, &position.x))
+				return std::move(*refused);
+			if (std::optional<ToolResult> refused = ReadAxis(arguments, "y", {}, &position.y))
+				return std::move(*refused);
+
+			std::string error;
+			PadReading reading;
+			const bool ran = server.RunOnCPUThread([&]() {
+				PadBase* pad = FindPad(index, &error);
+				if (!pad)
+					return;
+				if (!HasSticks(*pad))
+				{
+					error = fmt::format("The {} in pad {} has no analog sticks.", pad->GetInfo().name, index + 1);
+					return;
+				}
+				SetStick(*pad, left, position);
+				ReadPad(index, *pad, &reading);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!error.empty())
+				return ToolResult::Error(std::move(error));
+
+			return ToolResult::Structured(ReadingToJSON(reading));
+		}
+
+		std::optional<ToolResult> ReadStep(const Value& value, size_t number, InputStep* step)
+		{
+			const std::string where = fmt::format("steps[{}]", number);
+			if (!value.IsObject())
+				return ToolResult::Error(fmt::format("{} has to be an object with 'frames'.", where));
+
+			for (auto it = value.MemberBegin(); it != value.MemberEnd(); ++it)
+			{
+				const std::string_view key = StringOf(it->name);
+				if (key != "frames" && key != "buttons" && key != "left_stick" && key != "right_stick")
+					return ToolResult::Error(fmt::format("Unknown member '{}' in {}.", Clip(key), where));
+			}
+
+			const auto frames_it = value.FindMember("frames");
+			if (frames_it == value.MemberEnd())
+				return ToolResult::Error(fmt::format("{} has no 'frames'.", where));
+			if (std::optional<ToolResult> refused = ReadFrames(frames_it->value, where + ".frames", &step->frames))
+				return refused;
+
+			if (const auto it = value.FindMember("buttons"); it != value.MemberEnd())
+			{
+				// An empty list is a step with nothing pressed.
+				if (!(it->value.IsArray() && it->value.Empty()))
+				{
+					if (std::optional<ToolResult> refused = ReadButtonList(it->value, where + ".buttons", &step->buttons))
+						return refused;
+				}
+			}
+
+			for (const char* key : {"left_stick", "right_stick"})
+			{
+				const auto it = value.FindMember(key);
+				if (it == value.MemberEnd())
+					continue;
+				StickPosition position;
+				if (std::optional<ToolResult> refused = ReadStickPosition(it->value, fmt::format("{}.{}", where, key), &position))
+					return refused;
+				(key[0] == 'l' ? step->left : step->right) = position;
+			}
+
+			return std::nullopt;
+		}
+
+		ToolResult PlayInputSequence(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"steps", "pad"}))
+				return std::move(*refused);
+
+			u32 index = 0;
+			if (std::optional<ToolResult> refused = ReadPadNumber(arguments, &index))
+				return std::move(*refused);
+
+			const auto steps_it = arguments.FindMember("steps");
+			if (steps_it == arguments.MemberEnd() || !steps_it->value.IsArray() || steps_it->value.Empty() ||
+				steps_it->value.Size() > MAX_SEQUENCE_STEPS)
+			{
+				return ToolResult::Error(fmt::format("'steps' has to be a list of 1 to {} steps.", MAX_SEQUENCE_STEPS));
+			}
+
+			std::vector<InputStep> steps;
+			std::vector<u32> frames;
+			s64 total_frames = 0;
+			for (const Value& value : steps_it->value.GetArray())
+			{
+				InputStep step;
+				if (std::optional<ToolResult> refused = ReadStep(value, steps.size(), &step))
+					return std::move(*refused);
+				total_frames += step.frames;
+				frames.push_back(step.frames);
+				steps.push_back(std::move(step));
+			}
+			if (total_frames > MAX_INPUT_FRAMES)
+				return ToolResult::Error(fmt::format("The steps add up to {} frames; at most {} are allowed in one sequence.",
+					total_frames, MAX_INPUT_FRAMES));
+
+			// Every name is checked against the controller before anything is
+			// pressed, so a typo in the last step does not leave a half-played
+			// sequence behind.
+			std::vector<std::vector<u32>> pressed(steps.size());
+			bool resolved = false;
+			const auto apply = [&](size_t number) -> std::string {
+				std::string why;
+				PadBase* pad = FindPad(index, &why);
+				if (!pad)
+					return why;
+				if (!resolved)
+				{
+					for (size_t i = 0; i < steps.size(); i++)
+					{
+						if (!ResolveButtons(*pad, steps[i].buttons, &pressed[i], &why))
+							return fmt::format("steps[{}]: {}", i, why);
+						if ((steps[i].left.has_value() || steps[i].right.has_value()) && !HasSticks(*pad))
+							return fmt::format("steps[{}]: the {} in pad {} has no analog sticks.", i, pad->GetInfo().name, index + 1);
+					}
+					resolved = true;
+				}
+
+				// The step is the whole state of the controller: what it does not
+				// press is released, and a stick it does not move is centred.
+				for (const InputBindingInfo& binding : pad->GetInfo().bindings)
+				{
+					if (!IsButton(binding))
+						continue;
+					const auto& down = pressed[number];
+					const bool press = std::find(down.begin(), down.end(), binding.bind_index) != down.end();
+					ApplyButton(*pad, binding.bind_index, press ? FULL_PRESS : 0.0f);
+				}
+				if (HasSticks(*pad))
+				{
+					CenterSticks(*pad);
+					if (steps[number].left.has_value())
+						SetStick(*pad, true, steps[number].left.value());
+					if (steps[number].right.has_value())
+						SetStick(*pad, false, steps[number].right.value());
+				}
+				return {};
+			};
+
+			PadReading reading;
+			const auto finish = [&]() {
+				std::string ignored;
+				if (PadBase* pad = FindPad(index, &ignored))
+				{
+					ReleaseEverything(*pad);
+					ReadPad(index, *pad, &reading);
+				}
+			};
+
+			TimedRun run;
+			if (std::optional<ToolResult> failed = RunTimed(server, frames, apply, finish, &run))
+				return std::move(*failed);
+
+			rapidjson::Document result = ReadingToJSON(reading);
+			result.AddMember("steps_played", static_cast<u32>(steps.size()), result.GetAllocator());
+			result.AddMember("total_frames", static_cast<u32>(total_frames), result.GetAllocator());
+			AddTimedRun(result, run);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		ToolResult GetControllerState(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"pad"}))
+				return std::move(*refused);
+
+			u32 index = 0;
+			if (std::optional<ToolResult> refused = ReadPadNumber(arguments, &index))
+				return std::move(*refused);
+
+			std::string error;
+			PadReading reading;
+			const bool ran = server.RunOnCPUThread([&]() {
+				if (const PadBase* pad = FindPad(index, &error))
+					ReadPad(index, *pad, &reading);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!error.empty())
+				return ToolResult::Error(std::move(error));
+
+			return ToolResult::Structured(ReadingToJSON(reading));
+		}
+
+		ToolResult ListHotkeys(const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {}))
+				return std::move(*refused);
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			Value hotkeys(rapidjson::kArrayType);
+			for (const HotkeyInfo* hotkey : InputManager::GetHotkeyList())
+			{
+				Value entry(rapidjson::kObjectType);
+				AddString(entry, "name", hotkey->name, allocator);
+				AddString(entry, "category", hotkey->category, allocator);
+				AddString(entry, "display_name", hotkey->display_name, allocator);
+				hotkeys.PushBack(entry, allocator);
+			}
+			result.AddMember("count", hotkeys.Size(), allocator);
+			result.AddMember("hotkeys", hotkeys, allocator);
+			return ToolResult::Structured(std::move(result));
+		}
+
+		ToolResult TriggerHotkey(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"name", "action"}))
+				return std::move(*refused);
+
+			const auto name_it = arguments.FindMember("name");
+			if (name_it == arguments.MemberEnd() || !name_it->value.IsString() || name_it->value.GetStringLength() == 0)
+				return ToolResult::Error("Missing argument 'name', a hotkey name from list_hotkeys, such as \"TogglePause\".");
+			const std::string_view name = StringOf(name_it->value);
+
+			std::string_view action = "tap";
+			if (const auto it = arguments.FindMember("action"); it != arguments.MemberEnd())
+			{
+				if (!it->value.IsString() ||
+					(StringOf(it->value) != "tap" && StringOf(it->value) != "press" && StringOf(it->value) != "release"))
+				{
+					return ToolResult::Error("'action' has to be \"tap\", \"press\" or \"release\".");
+				}
+				action = StringOf(it->value);
+			}
+
+			const HotkeyInfo* found = nullptr;
+			for (const HotkeyInfo* hotkey : InputManager::GetHotkeyList())
+			{
+				if (StringUtil::compareNoCase(hotkey->name, name))
+				{
+					found = hotkey;
+					break;
+				}
+			}
+			if (!found)
+				return ToolResult::Error(fmt::format("There is no hotkey named '{}'; list_hotkeys has their names.", Clip(name)));
+
+			// The handlers expect the CPU thread, as for a bound key: 1 when the
+			// key goes down, 0 when it comes up.
+			const bool ran = server.RunOnCPUThread([found, action]() {
+				if (action != "release")
+					found->handler(1);
+				if (action != "press")
+					found->handler(0);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			AddString(result, "name", found->name, result.GetAllocator());
+			AddString(result, "action", action, result.GetAllocator());
+			return ToolResult::Structured(std::move(result));
+		}
 	} // namespace
 
 	void RegisterInputTools(MCPServer& server)
@@ -218,6 +1150,143 @@ namespace MCP
 						R"("additionalProperties":false}})",
 				MIN_SCREENSHOT_SIDE, MAX_SCREENSHOT_SIDE),
 			[&server](const Value& arguments) { return TakeScreenshot(server, arguments); },
+		});
+
+		// Pieces shared by the input schemas.
+		const std::string pad_schema = fmt::format(
+			R"("pad":{{"type":"integer","minimum":1,"maximum":{},"default":1,)"
+			R"("description":"Which controller: 1 and 2 are the console's ports, 3 to 5 the multitap slots B to D on )"
+			R"(port 1, 6 to 8 those on port 2."}})",
+			MAX_PAD_NUMBER);
+		const std::string buttons_schema = fmt::format(
+			R"({{"type":"array","minItems":1,"maxItems":{},"items":{{"type":"string","minLength":1}},)"
+			R"("description":"Button names, any case. On a DualShock 2: Up, Right, Down, Left, Triangle, Circle, Cross, )"
+			R"(Square, Select, Start, L1, L2, R1, R2, L3, R3, Analog, Pressure. Other controller types use their own )"
+			R"(names, listed by get_controller_state."}})",
+			MAX_BUTTONS_PER_CALL);
+		const std::string stick_schema =
+			R"({"type":"object","properties":{)"
+			R"("x":{"type":"number","minimum":-1,"maximum":1,"description":"-1 full left, 0 centre, 1 full right."},)"
+			R"("y":{"type":"number","minimum":-1,"maximum":1,"description":"-1 full up, 0 centre, 1 full down."}},)"
+			R"("required":["x","y"],"additionalProperties":false})";
+		constexpr const char* state_answer =
+			"'pressed' (names of the buttons held), 'button_values' (each button, 0 released to 255 fully pressed), "
+			"'left_stick' and 'right_stick' ('x' and 'y' from -1 to 1, 'raw_x' and 'raw_y' as the console reads them, "
+			"0 to 255), 'stick_center', 'analog_mode' (the controller's analog light), 'type', 'type_name' and "
+			"'neutral' (true when nothing is pressed and both sticks are centred). Sticks are left out for a "
+			"controller without them.";
+
+		tools.push_back({
+			"press_buttons",
+			"Press controller buttons",
+			fmt::format("Presses one or more buttons of an emulated controller at once, as if a player held them. Without "
+						"'frames' they stay down until release_buttons lets them go, or until the player's own key or "
+						"gamepad changes that button. With 'frames' they are held for that many video frames and then "
+						"released before the answer comes back: on a running game the frames are counted as they are "
+						"shown, on a paused one the machine advances exactly that many frames and stays paused. Buttons "
+						"not named are left as they are. Answers the controller's state afterwards: {}",
+				state_answer),
+			fmt::format(R"({{"type":"object","properties":{{"buttons":{},{},)"
+						R"("frames":{{"type":"integer","minimum":1,"maximum":{},)"
+						R"("description":"Hold the buttons this many frames, then release them. Leave out to keep them held."}}}},)"
+						R"("required":["buttons"],"additionalProperties":false}})",
+				buttons_schema, pad_schema, MAX_INPUT_FRAMES),
+			[&server](const Value& arguments) { return PressButtons(server, arguments); },
+		});
+
+		tools.push_back({
+			"release_buttons",
+			"Release controller buttons",
+			fmt::format("Lets go of buttons of an emulated controller. With 'buttons', only those are released. Without "
+						"it, everything is let go: every button released and both analog sticks centred, which hands the "
+						"controller back to the player's keyboard or gamepad. Releasing a button that is not held changes "
+						"nothing. Answers the controller's state afterwards: {}",
+				state_answer),
+			fmt::format(R"({{"type":"object","properties":{{"buttons":{},{}}},"additionalProperties":false}})",
+				buttons_schema, pad_schema),
+			[&server](const Value& arguments) { return ReleaseButtons(server, arguments); },
+		});
+
+		tools.push_back({
+			"set_analog_stick",
+			"Move an analog stick",
+			fmt::format("Puts the left or right analog stick of a DualShock 2 (or PS1 analog controller) at a position and "
+						"keeps it there until it is moved again, release_buttons without 'buttons' centres it, or the "
+						"player moves that stick. 'x' and 'y' go from -1 to 1: x -1 is full left and 1 full right, y -1 "
+						"full up and 1 full down, 0 is the centre. Many games only read the sticks with the analog mode "
+						"on ('analog_mode', toggled by the Analog button). Answers the controller's state afterwards: {}",
+				state_answer),
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("stick":{{"type":"string","enum":["left","right"],"description":"Which stick to move."}},)"
+						R"("x":{{"type":"number","minimum":-1,"maximum":1,"description":"-1 full left, 0 centre, 1 full right."}},)"
+						R"("y":{{"type":"number","minimum":-1,"maximum":1,"description":"-1 full up, 0 centre, 1 full down."}},)"
+						R"({}}},"required":["stick","x","y"],"additionalProperties":false}})",
+				pad_schema),
+			[&server](const Value& arguments) { return SetAnalogStick(server, arguments); },
+		});
+
+		tools.push_back({
+			"play_input_sequence",
+			"Play a timed input sequence",
+			fmt::format("Plays a list of steps on an emulated controller, one after the other, and answers when the last "
+						"one is over. Each step is the whole state of the controller for 'frames' video frames: the "
+						"buttons it names are held, every other button is released, and each stick is at the position "
+						"given or centred. After the last step everything is released and the sticks centred. On a "
+						"running game the frames are counted as they are shown; on a paused one the machine advances "
+						"exactly the frames of each step and stays paused at the end, which makes the timing exact. Every "
+						"button name is checked before the first step plays. If the machine is paused, reset or stopped "
+						"midway, or the frames take too long, the sequence stops, the controller is released and the "
+						"call fails. At most {} steps and {} frames in all. Answers 'steps_played', 'total_frames', "
+						"'first_frame' and 'last_frame' (the frame counter when it started and ended), 'paused' (it ran "
+						"by frame advance), and the controller's state at the end: {}",
+				MAX_SEQUENCE_STEPS, MAX_INPUT_FRAMES, state_answer),
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("steps":{{"type":"array","minItems":1,"maxItems":{},"items":{{"type":"object","properties":{{)"
+						R"("frames":{{"type":"integer","minimum":1,"maximum":{},"description":"How long the step lasts, in video frames."}},)"
+						R"("buttons":{{"type":"array","maxItems":{},"items":{{"type":"string","minLength":1}},)"
+						R"("description":"Buttons held during the step; the rest are released. Leave out or empty for none."}},)"
+						R"("left_stick":{},"right_stick":{}}},"required":["frames"],"additionalProperties":false}},)"
+						R"("description":"The steps, played in order."}},)"
+						R"({}}},"required":["steps"],"additionalProperties":false}})",
+				MAX_SEQUENCE_STEPS, MAX_INPUT_FRAMES, MAX_BUTTONS_PER_CALL, stick_schema, stick_schema, pad_schema),
+			[&server](const Value& arguments) { return PlayInputSequence(server, arguments); },
+		});
+
+		tools.push_back({
+			"get_controller_state",
+			"Read a controller's state",
+			fmt::format("Reads what an emulated controller is sending to the game right now, whoever set it: these tools, "
+						"the player's keyboard or gamepad. Answers 'pad' and {} Fails when no game is running or nothing "
+						"is plugged into that pad. Changes nothing.",
+				state_answer),
+			fmt::format(R"({{"type":"object","properties":{{{}}},"additionalProperties":false}})", pad_schema),
+			[&server](const Value& arguments) { return GetControllerState(server, arguments); },
+		});
+
+		tools.push_back({
+			"list_hotkeys",
+			"List hotkeys",
+			"Lists the emulator's hotkeys, the actions a key can be bound to in the hotkey settings (toggle pause, save "
+			"state to slot, toggle frame limit, screenshot, ...). Answers 'count' and 'hotkeys', each with 'name' (what "
+			"trigger_hotkey takes), 'category' and 'display_name'. Whether a key is bound to it does not matter. Changes "
+			"nothing.",
+			{},
+			[](const Value& arguments) { return ListHotkeys(arguments); },
+		});
+
+		tools.push_back({
+			"trigger_hotkey",
+			"Trigger a hotkey",
+			"Runs one of the emulator's hotkeys as if its key were used, whether or not a key is bound to it. 'action' "
+			"tap (the default) presses and releases it, which is what most hotkeys act on; press and release send only "
+			"one half, for hotkeys that act while held (such as HoldTurbo). The hotkey does what it does in the GUI, "
+			"including its own checks: one that needs a running game does nothing without one. Answers 'name' and "
+			"'action'.",
+			R"({"type":"object","properties":{)"
+			R"("name":{"type":"string","minLength":1,"description":"The hotkey's name as list_hotkeys gives it, such as TogglePause. Any case."},)"
+			R"("action":{"type":"string","enum":["tap","press","release"],"default":"tap","description":"What to do with the hotkey."}},)"
+			R"("required":["name"],"additionalProperties":false})",
+			[&server](const Value& arguments) { return TriggerHotkey(server, arguments); },
 		});
 
 		std::string error;
