@@ -1459,6 +1459,12 @@ namespace MCP
 				}
 
 				container = EmuConfig.GS.CaptureContainer;
+				if (!name.empty() && StringUtil::compareNoCase(Path::GetExtension(name), container))
+				{
+					error = fmt::format("'file_name' ends in '.{}', the extension the capture adds itself; leave it out.",
+						container);
+					return;
+				}
 				file = name.empty() ? fmt::format("{}.{}", GSGetBaseVideoFilename(), container) :
 									  Path::Combine(EmuFolders::Videos, fmt::format("{}.{}", name, container));
 				if (FileSystem::FileExists(file.c_str()))
@@ -1789,7 +1795,7 @@ namespace MCP
 				capture_answer),
 			fmt::format(R"({{"type":"object","properties":{{)"
 						R"("file_name":{{"type":"string","minLength":1,"maxLength":{},"pattern":"^[A-Za-z0-9_()-]([A-Za-z0-9 _.()-]*[A-Za-z0-9_()-])?$",)"
-						R"("description":"Name of the file without folder or extension. Leave out for the emulator's own name."}}}},)"
+						R"("description":"Name of the file without folder or extension; the capture adds the container's extension and refuses a name already ending in it. Leave out for the emulator's own name."}}}},)"
 						R"("additionalProperties":false}})",
 				MAX_CAPTURE_NAME_LENGTH),
 			[&server](const Value& arguments) { return StartVideoCapture(server, arguments); },
