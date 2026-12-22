@@ -843,6 +843,7 @@ set(pcsx2DebugToolsHeaders
 set(pcsx2MCPSources
 	MCP/HTTPServer.cpp
 	MCP/MCPServer.cpp
+	MCP/MCPTools_Config.cpp
 	MCP/MCPTools_Cpu.cpp
 	MCP/MCPTools_Game.cpp
 	MCP/MCPTools_Input.cpp

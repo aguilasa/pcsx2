@@ -372,6 +372,7 @@
     <ClCompile Include="LayeredSettingsInterface.cpp" />
     <ClCompile Include="MCP\HTTPServer.cpp" />
     <ClCompile Include="MCP\MCPServer.cpp" />
+    <ClCompile Include="MCP\MCPTools_Config.cpp" />
     <ClCompile Include="MCP\MCPTools_Cpu.cpp" />
     <ClCompile Include="MCP\MCPTools_Game.cpp" />
     <ClCompile Include="MCP\MCPTools_Input.cpp" />

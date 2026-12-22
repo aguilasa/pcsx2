@@ -815,6 +815,9 @@
     <ClCompile Include="MCP\MCPServer.cpp">
       <Filter>System\MCP</Filter>
     </ClCompile>
+    <ClCompile Include="MCP\MCPTools_Config.cpp">
+      <Filter>System\MCP</Filter>
+    </ClCompile>
     <ClCompile Include="MCP\MCPTools_Cpu.cpp">
       <Filter>System\MCP</Filter>
     </ClCompile>

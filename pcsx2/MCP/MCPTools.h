@@ -64,6 +64,9 @@ namespace MCP
 	// The game list, booting a game, and the running game and its disc.
 	void RegisterGameTools(MCPServer& server);
 
+	// Reading and changing the emulator's main settings (PCSX2.ini).
+	void RegisterConfigTools(MCPServer& server);
+
 	// Every group. Called once on a server that is not running yet.
 	inline void RegisterAllTools(MCPServer& server)
 	{
@@ -73,5 +76,6 @@ namespace MCP
 		RegisterStateTools(server);
 		RegisterInputTools(server);
 		RegisterGameTools(server);
+		RegisterConfigTools(server);
 	}
 } // namespace MCP
