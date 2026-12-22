@@ -12,6 +12,7 @@
 #include "MTGS.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadBase.h"
+#include "SIO/Pad/PadDualshock2.h"
 #include "VMManager.h"
 
 #include "common/Console.h"
@@ -225,13 +226,16 @@ namespace MCP
 		//
 		// Buttons are named by the controller type's own binding names (Cross,
 		// Start, L2, ...). Every press goes through ApplyButton() with a value
-		// from 0 (released) to 1 (fully pressed); a press is always 1 for now.
+		// from 0 (released) to 1 (fully pressed). A press is 1 unless the
+		// client gives a pressure, which only a DualShock 2's pressure-sensitive
+		// buttons take: the d-pad, the four face buttons, L1, R1, L2 and R2.
 
 		constexpr s64 MAX_PAD_NUMBER = static_cast<s64>(Pad::NUM_CONTROLLER_PORTS);
 		constexpr size_t MAX_BUTTONS_PER_CALL = 32;
 		constexpr size_t MAX_SEQUENCE_STEPS = 256;
 		constexpr s64 MAX_INPUT_FRAMES = 600;
 		constexpr float FULL_PRESS = 1.0f;
+		constexpr s64 MAX_PRESSURE = 255;
 
 		// A timed input gives up when the frames take longer than this: a fixed
 		// margin plus what the frames would take at 10 frames per second.
@@ -268,6 +272,41 @@ namespace MCP
 		bool IsButton(const InputBindingInfo& binding)
 		{
 			return IsPressable(binding.bind_type) && !IsStickDirection(binding.generic_mapping);
+		}
+
+		// Whether the console reads this button of this controller as a pressure
+		// from 0 to 255 rather than only as pressed or released. `bind_index`
+		// is that of a button binding: the motors' bindings reuse 0 and 1.
+		bool IsPressureButton(const PadBase& pad, u32 bind_index)
+		{
+			if (pad.GetType() != Pad::ControllerType::DualShock2)
+				return false;
+
+			switch (bind_index)
+			{
+				case PadDualshock2::Inputs::PAD_UP:
+				case PadDualshock2::Inputs::PAD_RIGHT:
+				case PadDualshock2::Inputs::PAD_DOWN:
+				case PadDualshock2::Inputs::PAD_LEFT:
+				case PadDualshock2::Inputs::PAD_TRIANGLE:
+				case PadDualshock2::Inputs::PAD_CIRCLE:
+				case PadDualshock2::Inputs::PAD_CROSS:
+				case PadDualshock2::Inputs::PAD_SQUARE:
+				case PadDualshock2::Inputs::PAD_L1:
+				case PadDualshock2::Inputs::PAD_R1:
+				case PadDualshock2::Inputs::PAD_L2:
+				case PadDualshock2::Inputs::PAD_R2:
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		// A pressure of 0 to 255 as the value PadBase::Set() takes, which the
+		// pad turns back into value * 255. 0 is a release.
+		float PressureToValue(u8 pressure)
+		{
+			return static_cast<float>(pressure) / static_cast<float>(MAX_PRESSURE);
 		}
 
 		bool HasSticks(const PadBase& pad)
@@ -370,14 +409,50 @@ namespace MCP
 			return true;
 		}
 
-		// The one place a button changes. A button is only written when its
-		// state changes: on a DualShock 2, writing the pressure modifier again
-		// rescales every other button's pressure once more.
+		// The one place a button changes. A pressure-sensitive button is
+		// written every time, since its state is its pressure and writing it
+		// again with the same value changes nothing. Any other button is only
+		// written when it goes down or up: on a DualShock 2, writing the
+		// pressure modifier again rescales every other button's pressure once
+		// more, and writing the analog button again toggles the analog mode.
 		void ApplyButton(PadBase& pad, u32 bind_index, float value)
 		{
+			if (IsPressureButton(pad, bind_index))
+			{
+				pad.Set(bind_index, value);
+				return;
+			}
+
 			const bool pressed = pad.GetRawInput(bind_index) != 0;
 			if (pressed != (value > 0.0f))
 				pad.Set(bind_index, value);
+		}
+
+		// On the CPU thread: why a pressure cannot be given for these buttons,
+		// or empty when every one of them reads pressure.
+		std::string RefusePressure(const PadBase& pad, const std::vector<u32>& indices)
+		{
+			for (const u32 bind_index : indices)
+			{
+				if (IsPressureButton(pad, bind_index))
+					continue;
+
+				const auto bindings = pad.GetInfo().bindings;
+				const auto it = std::find_if(bindings.begin(), bindings.end(),
+					[bind_index](const InputBindingInfo& binding) { return IsButton(binding) && binding.bind_index == bind_index; });
+				const char* name = (it != bindings.end()) ? it->name : "?";
+				if (pad.GetType() != Pad::ControllerType::DualShock2)
+				{
+					return fmt::format("'pressure' needs a DualShock 2; the {} in this pad has no pressure-sensitive "
+									   "buttons. Leave 'pressure' out.",
+						pad.GetInfo().name);
+				}
+				return fmt::format("'{}' is not pressure-sensitive, so 'pressure' cannot be given for it. On a "
+								   "DualShock 2 only Up, Right, Down, Left, Triangle, Circle, Cross, Square, L1, R1, L2 "
+								   "and R2 read pressure; press the others without it.",
+					name);
+			}
+			return {};
 		}
 
 		// Moves both directions of each stick to zero, which puts the sticks
@@ -418,6 +493,7 @@ namespace MCP
 			std::string type;
 			std::string type_name;
 			std::vector<std::pair<std::string, u8>> buttons;
+			std::vector<std::pair<std::string, u8>> pressures;
 			bool has_sticks = false;
 			u8 stick_center = 0;
 			std::tuple<u8, u8> left = {};
@@ -432,8 +508,11 @@ namespace MCP
 			reading->type_name = pad.GetInfo().display_name;
 			for (const InputBindingInfo& binding : pad.GetInfo().bindings)
 			{
-				if (IsButton(binding))
-					reading->buttons.emplace_back(binding.name, pad.GetRawInput(binding.bind_index));
+				if (!IsButton(binding))
+					continue;
+				reading->buttons.emplace_back(binding.name, pad.GetRawInput(binding.bind_index));
+				if (IsPressureButton(pad, binding.bind_index))
+					reading->pressures.emplace_back(binding.name, pad.GetPressure(binding.bind_index));
 			}
 			reading->has_sticks = HasSticks(pad);
 			reading->stick_center = StickCenter(pad);
@@ -487,6 +566,17 @@ namespace MCP
 			result.AddMember("pressed", pressed, allocator);
 			result.AddMember("button_values", values, allocator);
 
+			if (!reading.pressures.empty())
+			{
+				Value pressures(rapidjson::kObjectType);
+				for (const auto& [name, value] : reading.pressures)
+				{
+					Value key(name.c_str(), allocator);
+					pressures.AddMember(key, Value(static_cast<unsigned>(value)), allocator);
+				}
+				result.AddMember("pressure", pressures, allocator);
+			}
+
 			if (reading.has_sticks)
 			{
 				AddStick(result, "left_stick", reading.left, reading.stick_center);
@@ -535,6 +625,18 @@ namespace MCP
 				return ToolResult::Error(fmt::format("{} has to be a whole number of frames from 1 to {}.", where, MAX_INPUT_FRAMES));
 
 			*frames = static_cast<u32>(value.GetInt64());
+			return std::nullopt;
+		}
+
+		std::optional<ToolResult> ReadPressure(const Value& arguments, std::optional<u8>* pressure)
+		{
+			const auto it = arguments.FindMember("pressure");
+			if (it == arguments.MemberEnd())
+				return std::nullopt;
+			if (!it->value.IsInt64() || it->value.GetInt64() < 0 || it->value.GetInt64() > MAX_PRESSURE)
+				return ToolResult::Error(fmt::format("'pressure' has to be a whole number from 0 to {}.", MAX_PRESSURE));
+
+			*pressure = static_cast<u8>(it->value.GetInt64());
 			return std::nullopt;
 		}
 
@@ -739,7 +841,7 @@ namespace MCP
 
 		ToolResult PressButtons(const MCPServer& server, const Value& arguments)
 		{
-			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"buttons", "pad", "frames"}))
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"buttons", "pad", "frames", "pressure"}))
 				return std::move(*refused);
 
 			u32 index = 0;
@@ -762,6 +864,11 @@ namespace MCP
 				frames = count;
 			}
 
+			std::optional<u8> pressure;
+			if (std::optional<ToolResult> refused = ReadPressure(arguments, &pressure))
+				return std::move(*refused);
+			const float value = pressure.has_value() ? PressureToValue(pressure.value()) : FULL_PRESS;
+
 			std::vector<u32> indices;
 			std::string error;
 			PadReading reading;
@@ -771,8 +878,10 @@ namespace MCP
 					PadBase* pad = FindPad(index, &error);
 					if (!pad || !ResolveButtons(*pad, names, &indices, &error))
 						return;
+					if (pressure.has_value() && !(error = RefusePressure(*pad, indices)).empty())
+						return;
 					for (const u32 bind_index : indices)
-						ApplyButton(*pad, bind_index, FULL_PRESS);
+						ApplyButton(*pad, bind_index, value);
 					ReadPad(index, *pad, &reading);
 				});
 				if (!ran)
@@ -791,8 +900,14 @@ namespace MCP
 					return why;
 				if (indices.empty() && !ResolveButtons(*pad, names, &indices, &why))
 					return why;
+				if (pressure.has_value() && !(why = RefusePressure(*pad, indices)).empty())
+				{
+					// Nothing was pressed, so nothing is released at the end.
+					indices.clear();
+					return why;
+				}
 				for (const u32 bind_index : indices)
-					ApplyButton(*pad, bind_index, FULL_PRESS);
+					ApplyButton(*pad, bind_index, value);
 				return {};
 			};
 			const auto finish = [&]() {
@@ -1491,6 +1606,8 @@ namespace MCP
 			R"("required":["x","y"],"additionalProperties":false})";
 		constexpr const char* state_answer =
 			"'pressed' (names of the buttons held), 'button_values' (each button, 0 released to 255 fully pressed), "
+			"'pressure' (on a DualShock 2 only: each pressure-sensitive button's pressure as the console reads it, 0 "
+			"to 255), "
 			"'left_stick' and 'right_stick' ('x' and 'y' from -1 to 1, 'raw_x' and 'raw_y' as the console reads them, "
 			"0 to 255), 'stick_center', 'analog_mode' (the controller's analog light), 'type', 'type_name' and "
 			"'neutral' (true when nothing is pressed and both sticks are centred). Sticks are left out for a "
@@ -1504,13 +1621,21 @@ namespace MCP
 						"gamepad changes that button. With 'frames' they are held for that many video frames and then "
 						"released before the answer comes back: on a running game the frames are counted as they are "
 						"shown, on a paused one the machine advances exactly that many frames and stays paused. Buttons "
-						"not named are left as they are. Answers the controller's state afterwards: {}",
+						"are pressed all the way (255) unless 'pressure' says how hard, which only a DualShock 2's "
+						"pressure-sensitive buttons take: Up, Right, Down, Left, Triangle, Circle, Cross, Square, L1, R1, "
+						"L2 and R2. 'pressure' with any other button, or another controller type, fails and presses "
+						"nothing; 0 leaves the buttons released, and the held Pressure button scales the pressure as it "
+						"does for a key. Pressing a held button again sets its new pressure. Buttons not named are left "
+						"as they are. Answers the controller's state afterwards: {}",
 				state_answer),
 			fmt::format(R"({{"type":"object","properties":{{"buttons":{},{},)"
 						R"("frames":{{"type":"integer","minimum":1,"maximum":{},)"
-						R"("description":"Hold the buttons this many frames, then release them. Leave out to keep them held."}}}},)"
+						R"("description":"Hold the buttons this many frames, then release them. Leave out to keep them held."}},)"
+						R"("pressure":{{"type":"integer","minimum":0,"maximum":{},)"
+						R"("description":"How hard to press, from 0 (not at all) to {} (all the way, the default). DualShock 2 )"
+						R"(pressure-sensitive buttons only."}}}},)"
 						R"("required":["buttons"],"additionalProperties":false}})",
-				buttons_schema, pad_schema, MAX_INPUT_FRAMES),
+				buttons_schema, pad_schema, MAX_INPUT_FRAMES, MAX_PRESSURE, MAX_PRESSURE),
 			[&server](const Value& arguments) { return PressButtons(server, arguments); },
 		});
 
