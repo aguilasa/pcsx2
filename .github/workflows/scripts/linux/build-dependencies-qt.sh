@@ -128,6 +128,8 @@ if [ "$BUILD_FFMPEG" -ne 0 ]; then
 	rm -fr "ffmpeg-$FFMPEG"
 	tar xf "ffmpeg-$FFMPEG.tar.xz"
 	cd "ffmpeg-$FFMPEG"
+	# The hevc_qsv encoder pulls in the HEVC parsing code, which calls the HEVC SEI decoder
+	# without selecting it. The hevc parser selects it, so libavcodec has no undefined symbol.
 	CFLAGS="-Os $CFLAGS" CXXFLAGS="-Os $CXXFLAGS" \
 		./configure --prefix="$INSTALLDIR" \
 		--disable-all --disable-autodetect --disable-static --enable-shared \
@@ -135,6 +137,7 @@ if [ "$BUILD_FFMPEG" -ne 0 ]; then
 		--enable-gpl --enable-libx264 --enable-libopus --enable-vulkan --enable-ffnvcodec --enable-nvenc --enable-vaapi --enable-libvpl \
 		--enable-encoder=ffv1,qtrle,libx264*,aac,flac,libopus,pcm_s16be,pcm_s16le,*_vulkan,*_qsv,*_nvenc,*_vaapi \
 		--enable-muxer=avi,matroska,mov,mp3,mp4,wav \
+		--enable-parser=hevc \
 		--enable-protocol=file
 	make "-j$NPROCS"
 	make install
