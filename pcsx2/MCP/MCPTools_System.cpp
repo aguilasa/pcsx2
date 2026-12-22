@@ -6,6 +6,7 @@
 #include "Achievements.h"
 #include "BuildVersion.h"
 #include "Counters.h"
+#include "Host.h"
 #include "VMManager.h"
 
 #include "common/Console.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
@@ -383,6 +385,223 @@ namespace MCP
 
 			return CPUThreadUnavailable();
 		}
+
+		// Reads the optional true/false argument `name` into `value`, `fallback`
+		// when it is absent.
+		std::optional<ToolResult> ReadBoolean(const Value& arguments, const char* name, bool fallback, bool* value)
+		{
+			const auto it = arguments.FindMember(name);
+			if (it == arguments.MemberEnd())
+			{
+				*value = fallback;
+				return std::nullopt;
+			}
+
+			if (!it->value.IsBool())
+				return ToolResult::Error(fmt::format("'{}' has to be true or false.", name));
+
+			*value = it->value.GetBool();
+			return std::nullopt;
+		}
+
+		// Shutting down goes through the host, the way the emulator's own
+		// "Shut Down" does, so the window and the CPU thread's loop follow. The
+		// request only marks the machine as stopping; the CPU thread tears it
+		// down once it is back in its loop, which is waited for here.
+		ToolResult Shutdown(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"save_resume_state"}))
+				return std::move(*refused);
+
+			bool save_resume_state = false;
+			if (std::optional<ToolResult> refused = ReadBoolean(arguments, "save_resume_state", false, &save_resume_state))
+				return std::move(*refused);
+
+			VMState before = VMState::Shutdown;
+			const bool ran = server.RunOnCPUThread([&before, save_resume_state]() {
+				before = VMManager::GetState();
+				if (IsControllable(before))
+					Host::RequestVMShutdown(false, save_resume_state, save_resume_state);
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (before != VMState::Stopping && !IsControllable(before))
+				return NotControllable(before);
+
+			using Clock = std::chrono::steady_clock;
+			const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(MAX_WAIT_MS);
+			VMState after = before;
+			for (;;)
+			{
+				if (!server.RunOnCPUThread([&after]() { after = VMManager::GetState(); }))
+					return CPUThreadUnavailable();
+				if (after == VMState::Shutdown)
+					break;
+				if (Clock::now() >= deadline)
+				{
+					return ToolResult::Error(fmt::format(
+						"The virtual machine was asked to shut down but is still {} after {} ms.", GetVMStateName(after), MAX_WAIT_MS));
+				}
+
+				std::this_thread::sleep_for(PAUSE_POLL_INTERVAL);
+			}
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			AddString(result, "state", GetVMStateName(after));
+			result.AddMember("resume_state_saved", save_resume_state, result.GetAllocator());
+			return ToolResult::Structured(std::move(result));
+		}
+
+		// Emulation speed. Each limiter mode has its own target, a fraction of the
+		// console's real speed held in EmuConfig.EmulationSpeed; the speed hotkeys
+		// change the same fields. A change lives in the running configuration
+		// only: it is not written to the settings file, and the next reload of the
+		// settings (boot, the game's executable starting, a disc change, shutdown)
+		// brings back the saved targets.
+		constexpr double MIN_SPEED_PERCENT = 5.0;
+		constexpr double MAX_SPEED_PERCENT = 1000.0;
+
+		struct SpeedMode
+		{
+			const char* name;
+			LimiterModeType type;
+		};
+
+		constexpr SpeedMode SPEED_MODES[] = {
+			{"normal", LimiterModeType::Nominal},
+			{"turbo", LimiterModeType::Turbo},
+			{"slow_motion", LimiterModeType::Slomo},
+			{"unlimited", LimiterModeType::Unlimited},
+		};
+
+		const char* GetSpeedModeName(LimiterModeType type)
+		{
+			for (const SpeedMode& mode : SPEED_MODES)
+			{
+				if (mode.type == type)
+					return mode.name;
+			}
+
+			return "unknown";
+		}
+
+		// The target of a mode, or nullptr for unlimited, which has none.
+		float* GetSpeedScalar(LimiterModeType type)
+		{
+			switch (type)
+			{
+				case LimiterModeType::Nominal:
+					return &EmuConfig.EmulationSpeed.NominalScalar;
+				case LimiterModeType::Turbo:
+					return &EmuConfig.EmulationSpeed.TurboScalar;
+				case LimiterModeType::Slomo:
+					return &EmuConfig.EmulationSpeed.SlomoScalar;
+				default:
+					return nullptr;
+			}
+		}
+
+		double ToPercent(float scalar)
+		{
+			return std::round(static_cast<double>(scalar) * 1000.0) / 10.0;
+		}
+
+		ToolResult SetSpeed(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"mode", "percent"}))
+				return std::move(*refused);
+
+			std::optional<LimiterModeType> mode;
+			if (const auto it = arguments.FindMember("mode"); it != arguments.MemberEnd())
+			{
+				if (it->value.IsString())
+				{
+					const std::string_view name(it->value.GetString(), it->value.GetStringLength());
+					for (const SpeedMode& known : SPEED_MODES)
+					{
+						if (name == known.name)
+							mode = known.type;
+					}
+				}
+				if (!mode.has_value())
+					return ToolResult::Error("'mode' has to be one of: normal, turbo, slow_motion, unlimited.");
+			}
+
+			std::optional<double> percent;
+			if (const auto it = arguments.FindMember("percent"); it != arguments.MemberEnd())
+			{
+				if (!it->value.IsNumber() || !(it->value.GetDouble() >= MIN_SPEED_PERCENT) ||
+					!(it->value.GetDouble() <= MAX_SPEED_PERCENT))
+				{
+					return ToolResult::Error(
+						fmt::format("'percent' has to be a number from {} to {}.", MIN_SPEED_PERCENT, MAX_SPEED_PERCENT));
+				}
+				percent = it->value.GetDouble();
+			}
+
+			if (!mode.has_value() && !percent.has_value())
+				return ToolResult::Error("Give 'mode', 'percent' or both.");
+			if (percent.has_value() && mode == LimiterModeType::Unlimited)
+				return ToolResult::Error("The unlimited mode has no target speed: leave 'percent' out.");
+
+			VMState state = VMState::Shutdown;
+			std::optional<ToolResult> failure;
+			LimiterModeType active = LimiterModeType::Nominal;
+			float target = 0.0f;
+			float scalars[3] = {};
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (!IsControllable(state))
+					return;
+
+				const LimiterModeType chosen = mode.value_or(VMManager::GetLimiterMode());
+				if (percent.has_value())
+				{
+					float* scalar = GetSpeedScalar(chosen);
+					if (!scalar)
+					{
+						failure = ToolResult::Error(
+							"The emulator is in the unlimited mode, which has no target speed: give 'mode' as well.");
+						return;
+					}
+					if (percent.value() < 100.0 && Achievements::IsHardcoreModeActive())
+					{
+						failure = ToolResult::Error("Speeds below 100% are not allowed in RetroAchievements hardcore mode.");
+						return;
+					}
+
+					*scalar = static_cast<float>(percent.value() / 100.0);
+				}
+
+				// SetLimiterMode() does nothing when the mode stays the same, so the
+				// target is worked out again for a new percentage.
+				if (chosen != VMManager::GetLimiterMode())
+					VMManager::SetLimiterMode(chosen);
+				else
+					VMManager::UpdateTargetSpeed();
+
+				active = VMManager::GetLimiterMode();
+				target = VMManager::GetTargetSpeed();
+				scalars[0] = EmuConfig.EmulationSpeed.NominalScalar;
+				scalars[1] = EmuConfig.EmulationSpeed.TurboScalar;
+				scalars[2] = EmuConfig.EmulationSpeed.SlomoScalar;
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+			if (!IsControllable(state))
+				return NotControllable(state);
+			if (failure.has_value())
+				return std::move(*failure);
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			AddString(result, "mode", GetSpeedModeName(active));
+			result.AddMember("target_percent", ToPercent(target), allocator);
+			result.AddMember("normal_percent", ToPercent(scalars[0]), allocator);
+			result.AddMember("turbo_percent", ToPercent(scalars[1]), allocator);
+			result.AddMember("slow_motion_percent", ToPercent(scalars[2]), allocator);
+			return ToolResult::Structured(std::move(result));
+		}
 	} // namespace
 
 	void RegisterSystemTools(MCPServer& server)
@@ -474,6 +693,47 @@ namespace MCP
 						R"("required":["timeout_ms"],"additionalProperties":false}})",
 				MAX_WAIT_MS),
 			[&server](const Value& arguments) { return WaitForPause(server, arguments); },
+		});
+
+		tools.push_back({
+			"shutdown",
+			"Shut down the virtual machine",
+			"Stops the game and destroys the virtual machine, as the emulator's Shut Down command does, without "
+			"asking for confirmation; unsaved progress in the game is lost. PCSX2 itself stays open and the MCP server "
+			"keeps answering, with get_status reporting 'state' shutdown; boot starts a game again. With "
+			"'save_resume_state' true the machine is first saved to the game's resume save state, as the emulator "
+			"does on exit when that is enabled. Waits until the machine is gone (at most 10 seconds) and answers "
+			"'state' (shutdown) and 'resume_state_saved'. Fails when no game is running, or while the machine is "
+			"starting or resetting. When PCSX2 was started in batch mode it exits after the shutdown.",
+			R"({"type":"object","properties":{)"
+			R"("save_resume_state":{"type":"boolean","default":false,)"
+			R"("description":"Save the game's resume state before shutting down."}},)"
+			R"("additionalProperties":false})",
+			[&server](const Value& arguments) { return Shutdown(server, arguments); },
+		});
+
+		tools.push_back({
+			"set_speed",
+			"Set the emulation speed",
+			"Chooses how fast the virtual machine runs, as a percentage of the real console's speed. PCSX2 has four "
+			"speed modes, the same ones its hotkeys switch between: normal, turbo, slow_motion (each with its own "
+			"target percentage, by default 100, 200 and 50) and unlimited (as fast as the host can go). 'mode' makes "
+			"that mode the active one; 'percent' (5 to 1000) sets the target of 'mode', or of the active mode when "
+			"'mode' is left out. For example {\"percent\":200} runs the game at double speed in normal mode. Targets are "
+			"not saved to the settings: the emulator reloads them, bringing back the saved ones, whenever a game boots "
+			"or its executable starts after the BIOS, the disc changes, the machine shuts down or a setting is "
+			"changed; the active mode lasts until the next boot. Answers the active 'mode', its 'target_percent' (0 for unlimited; 100 can "
+			"show as a value close to it when the speed is synchronised with the host's refresh rate) and the "
+			"targets 'normal_percent', 'turbo_percent' and 'slow_motion_percent'. Works while a game is running or "
+			"paused; speeds below 100% are refused in RetroAchievements hardcore mode.",
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("mode":{{"type":"string","enum":["normal","turbo","slow_motion","unlimited"],)"
+						R"("description":"Speed mode to make active."}},)"
+						R"("percent":{{"type":"number","minimum":{},"maximum":{},)"
+						R"("description":"Target speed of the mode, in percent of the real console."}}}},)"
+						R"("minProperties":1,"additionalProperties":false}})",
+				MIN_SPEED_PERCENT, MAX_SPEED_PERCENT),
+			[&server](const Value& arguments) { return SetSpeed(server, arguments); },
 		});
 
 		std::string error;

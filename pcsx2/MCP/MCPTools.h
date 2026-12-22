@@ -61,6 +61,9 @@ namespace MCP
 	// Screenshots of the running game and controller input.
 	void RegisterInputTools(MCPServer& server);
 
+	// The game list, booting a game, and the running game and its disc.
+	void RegisterGameTools(MCPServer& server);
+
 	// Every group. Called once on a server that is not running yet.
 	inline void RegisterAllTools(MCPServer& server)
 	{
@@ -69,5 +72,6 @@ namespace MCP
 		RegisterMemoryTools(server);
 		RegisterStateTools(server);
 		RegisterInputTools(server);
+		RegisterGameTools(server);
 	}
 } // namespace MCP

@@ -373,6 +373,7 @@
     <ClCompile Include="MCP\HTTPServer.cpp" />
     <ClCompile Include="MCP\MCPServer.cpp" />
     <ClCompile Include="MCP\MCPTools_Cpu.cpp" />
+    <ClCompile Include="MCP\MCPTools_Game.cpp" />
     <ClCompile Include="MCP\MCPTools_Input.cpp" />
     <ClCompile Include="MCP\MCPTools_Memory.cpp" />
     <ClCompile Include="MCP\MCPTools_State.cpp" />

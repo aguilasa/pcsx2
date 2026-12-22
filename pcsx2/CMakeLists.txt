@@ -844,6 +844,7 @@ set(pcsx2MCPSources
 	MCP/HTTPServer.cpp
 	MCP/MCPServer.cpp
 	MCP/MCPTools_Cpu.cpp
+	MCP/MCPTools_Game.cpp
 	MCP/MCPTools_Input.cpp
 	MCP/MCPTools_Memory.cpp
 	MCP/MCPTools_State.cpp
