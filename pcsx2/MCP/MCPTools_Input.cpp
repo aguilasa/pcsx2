@@ -4,7 +4,10 @@
 #include "MCP/MCPTools.h"
 
 #include "Achievements.h"
+#include "Config.h"
 #include "Counters.h"
+#include "GS/GS.h"
+#include "GS/GSCapture.h"
 #include "Input/InputManager.h"
 #include "MTGS.h"
 #include "SIO/Pad/Pad.h"
@@ -12,7 +15,9 @@
 #include "VMManager.h"
 
 #include "common/Console.h"
+#include "common/FileSystem.h"
 #include "common/Image.h"
+#include "common/Path.h"
 #include "common/StringUtil.h"
 
 #include "fmt/format.h"
@@ -22,6 +27,7 @@
 #include <cmath>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1125,6 +1131,320 @@ namespace MCP
 			AddString(result, "action", action, result.GetAllocator());
 			return ToolResult::Structured(std::move(result));
 		}
+
+		// Video capture.
+		//
+		// The tools drive the recorder PCSX2 already has (GSCapture, on top of
+		// FFmpeg), the one the GUI's video capture action and its hotkey use:
+		// whether it records video, audio or both, the container, the codecs
+		// and the picture size all come from the capture settings. A capture
+		// starts and stops on the GS thread, as in the GUI, and the CPU thread
+		// waits for the GS before answering, so the file is open when a start
+		// answers and finished when a stop answers.
+
+		constexpr size_t MAX_CAPTURE_NAME_LENGTH = 128;
+
+		// How many "_partNNN" files are followed to find the one being written.
+		constexpr int MAX_CAPTURE_PARTS = 1000;
+
+		// The file the last capture started here went into. The GS moves a
+		// running capture on to a new file (name_part002.mp4, then _part003,
+		// ...) when the machine is reset or the renderer changes, so the file
+		// being written is found by following those names from this one.
+		// Handlers run one at a time, so this needs no lock.
+		std::string s_started_capture_file;
+
+		// The name the GS gives to the part of a capture that follows `file`.
+		std::string NextCapturePart(const std::string& file)
+		{
+			const std::string_view extension = Path::GetExtension(file);
+			std::string_view title = Path::GetFileTitle(file);
+			int part = 2;
+			if (const size_t pos = title.rfind("_part"); pos != std::string_view::npos)
+			{
+				const std::string_view digits = title.substr(pos + 5);
+				if (std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))
+				{
+					part = StringUtil::FromChars<int>(digits).value_or(1) + 1;
+					title = title.substr(0, pos);
+				}
+			}
+			return Path::BuildRelativePath(file, fmt::format("{}_part{:03d}.{}", title, part, extension));
+		}
+
+		struct CaptureReading
+		{
+			bool capturing = false;
+			bool video = false;
+			bool audio = false;
+			std::string next_part;
+			std::string elapsed;
+			s32 width = 0;
+			s32 height = 0;
+		};
+
+		// On the CPU thread, with a machine running or paused: what the
+		// recorder is doing, read on the GS thread.
+		CaptureReading ReadCapture()
+		{
+			const auto reading = std::make_shared<CaptureReading>();
+			MTGS::RunOnGSThread([reading]() {
+				reading->capturing = GSCapture::IsCapturing();
+				if (!reading->capturing)
+					return;
+				reading->video = GSCapture::IsCapturingVideo();
+				reading->audio = GSCapture::IsCapturingAudio();
+				reading->next_part = GSCapture::GetNextCaptureFileName();
+				reading->elapsed = std::string(GSCapture::GetElapsedTime().view());
+				const GSVector2i size = GSCapture::GetSize();
+				reading->width = size.x;
+				reading->height = size.y;
+			});
+			MTGS::WaitGS(false, false, false);
+			return *reading;
+		}
+
+		// The file a running capture writes, when this server started it.
+		// Captures started from the GUI or a hotkey are not known by name.
+		std::optional<std::string> CurrentCaptureFile(const CaptureReading& reading)
+		{
+			if (!reading.capturing || s_started_capture_file.empty())
+				return std::nullopt;
+
+			std::string file = s_started_capture_file;
+			for (int i = 0; i < MAX_CAPTURE_PARTS; i++)
+			{
+				std::string next = NextCapturePart(file);
+				if (next == reading.next_part)
+					return file;
+				file = std::move(next);
+			}
+			return std::nullopt;
+		}
+
+		bool IsMachineUp(VMState state)
+		{
+			return state == VMState::Running || state == VMState::Paused;
+		}
+
+		void AddCaptureFile(Value& object, const std::optional<std::string>& file, rapidjson::Document::AllocatorType& allocator)
+		{
+			if (file.has_value())
+				AddString(object, "file", file.value(), allocator);
+			else
+				object.AddMember("file", Value(rapidjson::kNullType), allocator);
+		}
+
+		void AddCaptureReading(Value& object, const CaptureReading& reading, rapidjson::Document::AllocatorType& allocator)
+		{
+			object.AddMember("video", reading.video, allocator);
+			object.AddMember("audio", reading.audio, allocator);
+			if (reading.video)
+			{
+				object.AddMember("width", reading.width, allocator);
+				object.AddMember("height", reading.height, allocator);
+			}
+			AddString(object, "elapsed", reading.elapsed, allocator);
+		}
+
+		// A file name the capture may use: no folder, nothing a file system
+		// on any platform refuses or reads as special.
+		bool IsCaptureName(std::string_view name)
+		{
+			if (name.empty() || name.size() > MAX_CAPTURE_NAME_LENGTH || name.front() == '.' || name.front() == ' ' ||
+				name.back() == '.' || name.back() == ' ')
+			{
+				return false;
+			}
+			return std::all_of(name.begin(), name.end(), [](char c) {
+				return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+					   c == '-' || c == '.' || c == ' ' || c == '(' || c == ')';
+			});
+		}
+
+		ToolResult StartVideoCapture(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {"file_name"}))
+				return std::move(*refused);
+
+			std::string name;
+			if (const auto it = arguments.FindMember("file_name"); it != arguments.MemberEnd() && !it->value.IsNull())
+			{
+				if (!it->value.IsString() || !IsCaptureName(StringOf(it->value)))
+				{
+					return ToolResult::Error(fmt::format(
+						"'file_name' has to be a file name of 1 to {} characters without a folder or extension: letters, "
+						"digits, spaces and _ - . ( ), not starting or ending with a dot or a space.",
+						MAX_CAPTURE_NAME_LENGTH));
+				}
+				name = StringOf(it->value);
+			}
+
+			VMState state = VMState::Shutdown;
+			std::string error;
+			std::string file;
+			std::string container;
+			bool started = false;
+			CaptureReading reading;
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (!IsMachineUp(state))
+					return;
+
+				const CaptureReading before = ReadCapture();
+				if (before.capturing)
+				{
+					const std::optional<std::string> current = CurrentCaptureFile(before);
+					error = current.has_value() ?
+								fmt::format("A video capture is already running into '{}'; stop it first.", current.value()) :
+								std::string("A video capture started from the emulator's menu or a hotkey is already "
+											"running; stop it first.");
+					return;
+				}
+				if (!EmuConfig.GS.EnableVideoCapture && !EmuConfig.GS.EnableAudioCapture)
+				{
+					error = "The capture settings record neither video nor audio: turn on EnableVideoCapture or "
+							"EnableAudioCapture in [EmuCore/GS] first.";
+					return;
+				}
+
+				container = EmuConfig.GS.CaptureContainer;
+				file = name.empty() ? fmt::format("{}.{}", GSGetBaseVideoFilename(), container) :
+									  Path::Combine(EmuFolders::Videos, fmt::format("{}.{}", name, container));
+				if (FileSystem::FileExists(file.c_str()))
+				{
+					error = fmt::format("'{}' already exists; give another 'file_name'.", file);
+					return;
+				}
+
+				const auto begun = std::make_shared<bool>(false);
+				MTGS::RunOnGSThread([begun, file]() { *begun = GSBeginCapture(file); });
+				MTGS::WaitGS(false, false, false);
+				started = *begun;
+				if (started)
+					reading = ReadCapture();
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+
+			if (state == VMState::Shutdown)
+				return ToolResult::Error("No game is running: start one first.");
+			if (!IsMachineUp(state))
+				return ToolResult::Error("The virtual machine is starting or stopping; try again shortly.");
+			if (!error.empty())
+				return ToolResult::Error(std::move(error));
+			if (!started)
+			{
+				// FFmpeg is loaded at run time: no codec at all for the container
+				// means its libraries could not be loaded, or it does not know
+				// the container.
+				if (GSCapture::GetVideoCodecList(container.c_str()).empty())
+				{
+					return ToolResult::Error(fmt::format(
+						"The capture did not start: FFmpeg's libraries (libavcodec, libavformat, libavutil, libswscale, "
+						"libswresample, in the version this build was made with) could not be loaded, or FFmpeg does not "
+						"know the container '{}' set in CaptureContainer.",
+						container));
+				}
+				return ToolResult::Error("The capture did not start: FFmpeg refused the capture settings (codec, pixel "
+										 "format, size or parameters). The emulator's log says which.");
+			}
+
+			s_started_capture_file = file;
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			AddString(result, "file", file, allocator);
+			AddString(result, "container", container, allocator);
+			AddCaptureReading(result, reading, allocator);
+			result.AddMember("paused", state == VMState::Paused, allocator);
+			return ToolResult::Structured(std::move(result),
+				fmt::format("Capturing {} into '{}'.{}",
+					(reading.video && reading.audio) ? "video and audio" : (reading.video ? "video" : "audio"), file,
+					(state == VMState::Paused) ? " The machine is paused: frames are recorded once it runs." : ""));
+		}
+
+		ToolResult StopVideoCapture(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {}))
+				return std::move(*refused);
+
+			VMState state = VMState::Shutdown;
+			CaptureReading before;
+			bool still_capturing = false;
+			std::optional<std::string> file;
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (!IsMachineUp(state))
+					return;
+
+				before = ReadCapture();
+				if (!before.capturing)
+					return;
+				file = CurrentCaptureFile(before);
+				MTGS::RunOnGSThread(&GSEndCapture);
+				MTGS::WaitGS(false, false, false);
+				still_capturing = ReadCapture().capturing;
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+
+			if (!before.capturing)
+			{
+				s_started_capture_file.clear();
+				return ToolResult::Error("No video capture is running, so there is nothing to stop; start_video_capture "
+										 "starts one.");
+			}
+			if (still_capturing)
+				return ToolResult::Error("The video capture did not stop; the emulator's log may say why.");
+
+			s_started_capture_file.clear();
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			AddCaptureFile(result, file, allocator);
+			AddCaptureReading(result, before, allocator);
+			if (file.has_value())
+				result.AddMember("size_bytes", FileSystem::GetPathFileSize(file->c_str()), allocator);
+			return ToolResult::Structured(std::move(result),
+				file.has_value() ? fmt::format("Stopped the capture into '{}' after {}.", file.value(), before.elapsed) :
+								   fmt::format("Stopped the capture started from the emulator's menu or a hotkey, after {}; "
+											   "its file is in the videos folder.",
+									   before.elapsed));
+		}
+
+		ToolResult GetVideoCaptureStatus(const MCPServer& server, const Value& arguments)
+		{
+			if (std::optional<ToolResult> refused = RejectUnknownArguments(arguments, {}))
+				return std::move(*refused);
+
+			VMState state = VMState::Shutdown;
+			CaptureReading reading;
+			const bool ran = server.RunOnCPUThread([&]() {
+				state = VMManager::GetState();
+				if (IsMachineUp(state))
+					reading = ReadCapture();
+			});
+			if (!ran)
+				return CPUThreadUnavailable();
+
+			// A capture always ends with the machine, and the GUI may have
+			// stopped the one started here.
+			if (!reading.capturing)
+				s_started_capture_file.clear();
+
+			rapidjson::Document result(rapidjson::kObjectType);
+			auto& allocator = result.GetAllocator();
+			result.AddMember("capturing", reading.capturing, allocator);
+			if (reading.capturing)
+			{
+				const std::optional<std::string> file = CurrentCaptureFile(reading);
+				AddCaptureFile(result, file, allocator);
+				result.AddMember("started_by_server", file.has_value(), allocator);
+				AddCaptureReading(result, reading, allocator);
+			}
+			return ToolResult::Structured(std::move(result));
+		}
 	} // namespace
 
 	void RegisterInputTools(MCPServer& server)
@@ -1289,8 +1609,57 @@ namespace MCP
 			[&server](const Value& arguments) { return TriggerHotkey(server, arguments); },
 		});
 
+		constexpr const char* capture_answer =
+			"'video' and 'audio' (what is being recorded), 'width' and 'height' of the recorded picture when there is "
+			"video, and 'elapsed' (recorded time, HH:MM:SS)";
+
+		tools.push_back({
+			"start_video_capture",
+			"Start recording video",
+			fmt::format("Starts recording the running game to a file with the emulator's own recorder (FFmpeg), as its "
+						"video capture menu entry does. What is recorded (video, audio or both), the container, the "
+						"codecs and the picture size come from the capture settings in [EmuCore/GS]. Without 'file_name' "
+						"the file gets the name the emulator gives (game title, serial, date and time) in its videos "
+						"folder; with it, that name plus the container's extension, in the same folder. An existing file "
+						"is never overwritten. Recording goes on until stop_video_capture, the game stops, or the capture "
+						"is stopped from the emulator; on a reset it continues in a new file named ..._part002 and so "
+						"on. A paused machine records nothing until it runs or advances frames. Fails when no game is "
+						"running, a capture is already running, or FFmpeg cannot start it. Answers 'file' (full path), "
+						"'container', 'paused' and {}.",
+				capture_answer),
+			fmt::format(R"({{"type":"object","properties":{{)"
+						R"("file_name":{{"type":"string","minLength":1,"maxLength":{},"pattern":"^[A-Za-z0-9_()-]([A-Za-z0-9 _.()-]*[A-Za-z0-9_()-])?$",)"
+						R"("description":"Name of the file without folder or extension. Leave out for the emulator's own name."}}}},)"
+						R"("additionalProperties":false}})",
+				MAX_CAPTURE_NAME_LENGTH),
+			[&server](const Value& arguments) { return StartVideoCapture(server, arguments); },
+		});
+
+		tools.push_back({
+			"stop_video_capture",
+			"Stop recording video",
+			fmt::format("Stops the running video capture, whoever started it, and answers once the file is finished and "
+						"closed. Answers 'file' (full path of the file just written, or null for a capture started from "
+						"the emulator's menu or a hotkey), 'size_bytes' when the file is known, and {} at the moment it "
+						"stopped. Fails when no capture is running.",
+				capture_answer),
+			{},
+			[&server](const Value& arguments) { return StopVideoCapture(server, arguments); },
+		});
+
+		tools.push_back({
+			"get_video_capture_status",
+			"Read the video capture status",
+			fmt::format("Tells whether a video capture is running. Answers 'capturing'; while one runs, also 'file' (full "
+						"path of the file being written, or null for a capture started from the emulator's menu or a "
+						"hotkey), 'started_by_server' and {}. Changes nothing.",
+				capture_answer),
+			{},
+			[&server](const Value& arguments) { return GetVideoCaptureStatus(server, arguments); },
+		});
+
 		std::string error;
 		if (!server.RegisterTools(std::move(tools), &error))
-			Console.Error(fmt::format("MCP: Failed to register the screenshot and input tools: {}", error));
+			Console.Error(fmt::format("MCP: Failed to register the screenshot, video capture and input tools: {}", error));
 	}
 } // namespace MCP
