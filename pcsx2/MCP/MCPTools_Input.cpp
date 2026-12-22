@@ -123,6 +123,50 @@ namespace MCP
 			return out;
 		}
 
+		// Scales a width x height picture by the largest factor that fits it in
+		// out_width x out_height (at most 1, so it only shrinks), averaging
+		// each output pixel over the block of input pixels it covers, and
+		// centres the result on black. Every byte channel is averaged on its
+		// own, so the pixel layout does not matter.
+		std::vector<u32> ShrinkToFit(const std::vector<u32>& pixels, u32 width, u32 height, u32 out_width, u32 out_height)
+		{
+			const double factor = std::min({1.0, static_cast<double>(out_width) / width,
+				static_cast<double>(out_height) / height});
+			const u32 fit_width = std::clamp(static_cast<u32>(std::lround(width * factor)), 1u, std::min(width, out_width));
+			const u32 fit_height =
+				std::clamp(static_cast<u32>(std::lround(height * factor)), 1u, std::min(height, out_height));
+			const u32 left = (out_width - fit_width) / 2;
+			const u32 top = (out_height - fit_height) / 2;
+
+			std::vector<u32> out(static_cast<size_t>(out_width) * out_height, 0);
+			for (u32 y = 0; y < fit_height; y++)
+			{
+				const u32 y0 = static_cast<u32>(static_cast<u64>(y) * height / fit_height);
+				const u32 y1 = std::max(y0 + 1, static_cast<u32>(static_cast<u64>(y + 1) * height / fit_height));
+				for (u32 x = 0; x < fit_width; x++)
+				{
+					const u32 x0 = static_cast<u32>(static_cast<u64>(x) * width / fit_width);
+					const u32 x1 = std::max(x0 + 1, static_cast<u32>(static_cast<u64>(x + 1) * width / fit_width));
+					u64 sum[4] = {};
+					for (u32 sy = y0; sy < y1; sy++)
+					{
+						const u32* row = pixels.data() + static_cast<size_t>(sy) * width;
+						for (u32 sx = x0; sx < x1; sx++)
+						{
+							for (u32 c = 0; c < 4; c++)
+								sum[c] += (row[sx] >> (c * 8)) & 0xFFu;
+						}
+					}
+					const u64 count = static_cast<u64>(y1 - y0) * (x1 - x0);
+					u32 pixel = 0;
+					for (u32 c = 0; c < 4; c++)
+						pixel |= static_cast<u32>((sum[c] + count / 2) / count) << (c * 8);
+					out[static_cast<size_t>(top + y) * out_width + left + x] = pixel;
+				}
+			}
+			return out;
+		}
+
 		// The picture comes from the frame the GS last put on screen, read back
 		// on the GS thread. Without a size it is that frame at the renderer's
 		// internal resolution, pixel for pixel. With a size the frame is scaled
@@ -166,24 +210,15 @@ namespace MCP
 										 "while paused; let at least one frame run first.");
 			}
 
-			// The GS centres the frame and never draws it smaller than the size
-			// asked for, but a vertical stretch other than 100% can make it
-			// taller (or wider): the middle of the picture is kept at that size.
+			// The GS centres the frame on black and never makes the picture
+			// smaller than the size asked for, but a vertical stretch other than
+			// 100% can draw the frame taller (or wider) than that size. The whole
+			// picture is then shrunk to fit and centred on black again.
 			if (scaled && (width != requested_width.value() || height != requested_height.value()))
 			{
-				const u32 out_width = std::min(width, requested_width.value());
-				const u32 out_height = std::min(height, requested_height.value());
-				const u32 left = (width - out_width) / 2;
-				const u32 top = (height - out_height) / 2;
-				std::vector<u32> cropped(static_cast<size_t>(out_width) * out_height);
-				for (u32 y = 0; y < out_height; y++)
-				{
-					std::copy_n(pixels.begin() + (static_cast<size_t>(top + y) * width + left), out_width,
-						cropped.begin() + static_cast<size_t>(y) * out_width);
-				}
-				pixels = std::move(cropped);
-				width = out_width;
-				height = out_height;
+				pixels = ShrinkToFit(pixels, width, height, requested_width.value(), requested_height.value());
+				width = requested_width.value();
+				height = requested_height.value();
 			}
 
 			// The frame's alpha channel is the GS's, not a transparency mask.
